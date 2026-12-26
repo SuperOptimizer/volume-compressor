@@ -267,10 +267,11 @@ static void dct_equivalence(void) {
 }
 
 /* scalar reference of the post-filter (one face position at a time, in the
- * same axis order), against which the 16-lane AVX2 path must be exact */
+ * same axis order), against which the 16-lane AVX2 path must be exact. A last
+ * block of one voxel has no second voxel: its face is left alone */
 static void deblock_ref_axis(uint8_t *vol, size_t n_outer, size_t n_mid, size_t n_in, size_t s_outer,
                              size_t s_mid, size_t s_in, int c) {
-  for (size_t f = 16; f < n_in; f += 16)
+  for (size_t f = 16; f + 1 < n_in; f += 16)
     for (size_t o = 0; o < n_outer; o++)
       for (size_t m = 0; m < n_mid; m++) {
         uint8_t *q0 = vol + o * s_outer + m * s_mid + f * s_in, *p0 = q0 - s_in;
@@ -285,8 +286,7 @@ static void deblock_ref_axis(uint8_t *vol, size_t n_outer, size_t n_mid, size_t 
         *q0 = (uint8_t)(Q0 - delta);
       }
 }
-static void deblock_matches_reference(void) {
-  const size_t nz = 40, ny = 37, nx = 70; /* non-multiples of 16: exercises the scalar tails */
+static void deblock_matches_reference(size_t nz, size_t ny, size_t nx) {
   uint8_t *a = malloc(nz * ny * nx), *b = malloc(nz * ny * nx);
   uint32_t seed = 77;
   for (float q = 1.0f; q <= 64.0f; q *= 4.0f) {
@@ -311,7 +311,9 @@ static void deblock_matches_reference(void) {
 
 int main(void) {
   dct_equivalence();
-  deblock_matches_reference();
+  deblock_matches_reference(40, 37, 70); /* non-multiples of 16: exercises the scalar tails */
+  deblock_matches_reference(33, 49, 65); /* 16 n + 1: a last block of one voxel on every axis */
+  deblock_matches_reference(17, 37, 70);
   layout_and_roundtrip();
   block_vs_full(1, 2.0f);
   block_vs_full(2, 9.5f);

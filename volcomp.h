@@ -4903,7 +4903,7 @@ __attribute__((always_inline)) VF_TARGET_AVX2 static inline void vf_deblock_16(u
 VF_TARGET_AVX2 static void vf_deblock_axis_avx2(uint8_t *vol, size_t n_outer, size_t n_mid, size_t n_in,
                                                 size_t s_outer, size_t s_mid, size_t s_in, int c, int zg) {
   /* filters planes along the "in" axis; (outer, mid) enumerate the lines */
-  for (size_t f = 16; f < n_in; f += 16)
+  for (size_t f = 16; f + 1 < n_in; f += 16) /* (a last block of one voxel: its face has no Q1, and is left alone) */
     for (size_t o = 0; o < n_outer; o++) {
       uint8_t *base = vol + o * s_outer + f * s_in;
       size_t m = 0;
@@ -4917,7 +4917,7 @@ VF_TARGET_AVX2 static void vf_deblock_axis_avx2(uint8_t *vol, size_t n_outer, si
 #endif /* VF_HAVE_AVX2 */
 static void vf_deblock_axis_c(uint8_t *vol, size_t n_outer, size_t n_mid, size_t n_in,
                               size_t s_outer, size_t s_mid, size_t s_in, int c, int zg) {
-  for (size_t f = 16; f < n_in; f += 16)
+  for (size_t f = 16; f + 1 < n_in; f += 16) /* (a last block of one voxel: its face has no Q1, and is left alone) */
     for (size_t o = 0; o < n_outer; o++) {
       uint8_t *base = vol + o * s_outer + f * s_in;
       for (size_t m = 0; m < n_mid; m++)
