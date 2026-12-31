@@ -17,7 +17,7 @@ no dependencies beyond libc/libm.
 
 Volumes of other element types (`uint16`, `int16`, `uint32`, `int32`,
 `float32`) have their own pair of modes, exact and error-bounded:
-[Typed volumes](#typed-volumes-modes-7-and-8) below.
+[Typed volumes](#typed-volumes-modes-7-to-10) below.
 
 There are also two further modes for **binary masks** (below):
 `volcomp_mask_encode`, where half the spatial resolution costs 30× less than
@@ -54,6 +54,9 @@ the raw chunk plus 8 bytes, so it is always safe to reach for.
   the same context model over the **full 128³** mask, no pool and no
   interpolation, decoding to 0/255 voxel for voxel. **0.0255 bits per voxel** on
   the same data — 4.5× mode 4, still 2.4× smaller than packbits + zstd-19.
+- Labels (`volcomp_labels_encode`): a `uint8` volume of few values, exactly, with the
+  masks' range coder asking for each voxel which neighbour's label it has. See
+  [Label volumes](#label-volumes-mode-11) below.
 - Format: [`spec/format.md`](../spec/format.md). Header byte 5 records the mode,
   and volcomp 1.0 rejects a nonzero value there, so old readers cannot
   misread a lossless chunk; `q >= 1` streams are byte-identical to 1.0's.
@@ -155,7 +158,32 @@ q16. Details and the full candidate study: [`docs/surface_mode.md`](surface_mode
 Format: [`spec/format.md`](../spec/format.md) §13. A revision-3 reader refuses these
 chunks cleanly.
 
-## Typed volumes (modes 7 and 8)
+## Label volumes (mode 11)
+
+```c
+st = volcomp_labels_encode(src, enc, 8 + VOLCOMP_CHUNK_VOXELS, &n);   /* exact */
+st = volcomp_decode(enc, n, dst, VOLCOMP_CHUNK_VOXELS);               /* the same call as ever */
+```
+
+For `uint8` volumes whose values are names: segmentations, kinds of voxel, bit flags.
+Any chunk is taken, with up to all 256 values. Each voxel is coded with a few yes/no
+questions to an adaptive range coder: is it the label one plane back, else the nearest
+other label among the 12 causal neighbours, else the next one, else which. A chunk of one
+label is 9 bytes. One that would take more than 2 bits a voxel is written as
+`volcomp_encode` writes it at `q = 0`, so the stream never exceeds raw + 8 bytes.
+
+| data | `q = 0` | labels | mode 5 |
+|---|--:|--:|--:|
+| kinds of a dense winding volume, 85 values, 174 chunks | 46 632 689 | 17 085 248 | |
+| the 256³ PHercParis4 recto mask, 0/255, 8 chunks | 165 081 | 49 063 | 53 459 |
+
+Label chunks like the first decode at some 100 MB/s a core, a fifth of the speed of
+`q = 0` (the mask at 300, against 370 in mode 5), and `volcomp_decode_block` decodes the chunk down to the
+block's last plane: for random access to single blocks, `q = 0` is the better form.
+`volcomp_encode` never writes mode 11, so programs that call it keep serving readers older
+than 1.5.0, which refuse label chunks. Format: [`spec/format.md`](../spec/format.md) §16.
+
+## Typed volumes (modes 7 to 10)
 
 ```c
 size_t cap = volcomp_typed_encode_bound(VOLCOMP_DTYPE_U16);   /* 10 + 128^3 * 2 */
@@ -163,7 +191,7 @@ st = volcomp_encode_typed(src /* 128^3 uint16_t, z-major */, VOLCOMP_DTYPE_U16, 
 st = volcomp_encode_typed(src, VOLCOMP_DTYPE_U16, 16.0f, enc, cap, &n);  /* |x - x_hat| <= 8 everywhere */
 st = volcomp_decode_typed(enc, n, dst, 128 * 128 * 128 * sizeof(uint16_t), VOLCOMP_DTYPE_U16);
 st = volcomp_decode_block_typed(enc, n, bz, by, bx, blk, 4096 * sizeof(uint16_t), VOLCOMP_DTYPE_U16);
-volcomp_dtype dt; st = volcomp_chunk_dtype(enc, n, &dt);   /* VOLCOMP_DTYPE_U8 for modes 0..6 */
+volcomp_dtype dt; st = volcomp_chunk_dtype(enc, n, &dt);   /* VOLCOMP_DTYPE_U8 for the u8 modes */
 ```
 
 For volumes whose elements are not bytes: `VOLCOMP_DTYPE_U16`, `I16`, `U32`, `I32`
@@ -244,6 +272,33 @@ The same field in other dtypes:
 Format: [`spec/format.md`](../spec/format.md) §14. A revision-4 reader refuses
 these chunks cleanly.
 
+### A predictor a block (modes 9 and 10)
+
+```c
+st = volcomp_encode_typed_pred(src, VOLCOMP_DTYPE_I32, 0.0f, enc, cap, &n);   /* exact; q > 0 as above */
+```
+
+`volcomp_encode_typed` predicts along z only, which leaves a field's slope along the
+other axes in the residuals. This call takes the same arguments, keeps the same bounds
+and is read by the same calls, but chooses for every 16³ block the best of eight linear
+predictors, all but the first exact on a sloping plane (z + x − zx and its two sisters,
+their means, the 7-neighbour Lorenzo form, a 13-neighbour smoother). Where that does not
+pay, it writes the stream `volcomp_encode_typed` writes.
+
+| data, exact unless said | mode 7 / 8 | mode 9 / 10 |
+|---|--:|--:|
+| dense winding volume, `int32` in 1/256 turn, 174 chunks | 111 489 707 | 81 793 216 |
+| the same at `q = 2` | 83 239 350 | 65 190 836 |
+| `W · 256` as above with the axis tilted, `uint16` | 376 651 | 272 515 |
+| `W` as `float32`, every mantissa bit live | 4 350 758 | 1 412 430 |
+| `W` as `int32` with 20 fractional bits | 4 152 735 | 1 191 489 |
+| CT values × 257, `uint16` | 3 073 950 | 3 073 950 (mode 7) |
+
+It decodes at 0.5 to 0.6 of mode 7's speed (500 to 600 MB/s a core against 900 to 1000
+on the winding volume, counting `int32` bytes) and encodes at about half. A single block
+still decodes from its one substream. Readers older than 1.5.0 refuse both modes.
+Format: [`spec/format.md`](../spec/format.md) §15.
+
 ## Decode-side deblocking (optional, any existing stream)
 
 ```c
@@ -279,6 +334,7 @@ the encoder-side alternatives that were rejected:
 cmake --preset release && cmake --build --preset release && ctest --preset release
 ./build/release/volcomp encode chunk.u8 chunk.volc --q=8      # --q=0 for lossless
 ./build/release/volcomp encode prob.u8 prob.volc --q=64 --surface   # surface chunk, threshold 128
+./build/release/volcomp encode kinds.u8 kinds.volc --labels         # label volume, exact
 ./build/release/volcomp verify chunk.volc chunk.u8
 ./build/release/volcomp shard-pack chunks/ shard.bin --q=8     # chunks/z_y_x.u8
 tools/fetch_corpus.sh fetch tune && ./build/release/volcomp-bench --corpus=corpus/tune

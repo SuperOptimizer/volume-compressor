@@ -4,14 +4,14 @@ volcomp is a single-header C compressor (`volcomp.h`) for `uint8` volumes, built
 scroll micro-CT and for the model predictions made from it. Each 16³ block is coded with a 3-D DCT, a
 dead-zone quantiser and a tANS entropy coder. Blocks are grouped into independently decodable 128³ chunks,
 and chunks sit in ordinary zarr v3 `sharding_indexed` shards of 1024³. There is one quality knob, `q`, plus
-exact modes: lossless (`q = 0`), two binary-mask modes, and a surface mode that keeps a probability
+exact modes: lossless (`q = 0`), two binary-mask modes, a label mode, and a surface mode that keeps a probability
 threshold exact for every voxel. The decoder also compiles to WebAssembly. No threads, no dependencies
 beyond libc/libm.
 
 Released with it (September 2026 contest submission, full writeup in
 [docs/SUBMISSION_2026-09.md](docs/SUBMISSION_2026-09.md)):
 
-- the C library (version 1.3.0, format revision 4), a CLI, tests, fuzz targets and the
+- the C library (version 1.5.0, format revision 6), a CLI, tests, fuzz targets and the
   [format specification](spec/format.md);
 - a Python zarr v3 codec, `volcomp-zarr` ([python/](python/README.md)), registered as `"volcomp"`;
 - a single-file browser viewer, [web/dist/volcomp_viewer.html](web/dist/volcomp_viewer.html);
@@ -99,7 +99,8 @@ import zarr
 from volcomp_zarr import VolcompCodec
 z = zarr.create_array(store, shape=shape, chunks=(128,) * 3, shards=(1024,) * 3, dtype="uint8",
                       serializer=VolcompCodec(q=8), compressors=None, fill_value=0)
-# VolcompCodec(q=0) lossless; mode="mask" | "mask-lossless"; mode="surface", q=64, threshold=128
+# VolcompCodec(q=0) lossless; mode="mask" | "mask-lossless"; mode="surface", q=64, threshold=128;
+# mode="labels" for uint8 label volumes; mode="predict", q=0 for int32 winding fields and the like
 ```
 
 Importing `volcomp_zarr` registers the codec, so `zarr.open(...)` reads a local copy of any mirror store;
@@ -189,10 +190,13 @@ is q/8 and the AC step is q·(1+r)^0.65 with r = x+y+z. Error grows with q; ther
 | 4 | mask | 2x2x2 majority pool of a binary mask (64³), context-coded, decoded trilinearly to a 0..255 ramp | 0.0057 bits/voxel on the PHercParis4 recto, 11x smaller than packbits + zstd-19 |
 | 5 | mask, spatially lossless | the full 128³ binary mask, same coder, decodes to exact 0/255 | 0.0255 bits/voxel, 2.4x smaller than packbits + zstd-19 |
 | 6 | surface | a DCT base with a flat step law plus a refinement that keeps a threshold exact | 0.71-0.78x the size of q 8 at q 64 |
-| 7-8 | typed (format revision 5, volcomp 1.4.0) | `uint16` / `int16` / `uint32` / `int32` / `float32` chunks with the lossless coder widened to the element: mode 7 exact, mode 8 within q/2 of every element (`volcomp_encode_typed`, [docs/api.md](docs/api.md)) | 11.3x exact, 18.7x at an error of 4 on a smooth `W · 256` winding field |
+| 7-8 | typed (since format revision 5, volcomp 1.4.0) | `uint16` / `int16` / `uint32` / `int32` / `float32` chunks with the lossless coder widened to the element: mode 7 exact, mode 8 within q/2 of every element (`volcomp_encode_typed`, [docs/api.md](docs/api.md)) | 11.3x exact, 18.7x at an error of 4 on a smooth `W · 256` winding field |
+| 9-10 | typed, a predictor a block (format revision 6, volcomp 1.5.0) | modes 7 and 8 with one of eight linear predictors chosen for every 16³ block, for smooth fields with a slope (`volcomp_encode_typed_pred`) | 0.73x the size of mode 7 on dense winding volumes (`int32`, 1/256 turn): 1.79 bits an element |
+| 11 | labels (format revision 6, volcomp 1.5.0) | `uint8` volumes of few values in regions, exactly: segmentations, kinds, bit flags; context-coded from the 12 causal neighbours' labels (`volcomp_labels_encode`) | 0.37 bits/voxel on the kinds of a dense winding volume (85 values), 0.37x the size of `q = 0`; decodes some 100 MB/s a core |
 
-An older reader rejects a mode it does not know instead of misreading it. Every mode decodes through the
-same `volcomp_decode` call.
+An older reader rejects a mode it does not know instead of misreading it; modes 9 to 11 are written only by
+the two calls named above, never by `volcomp_encode` or `volcomp_encode_typed`. Every `uint8` mode decodes
+through the same `volcomp_decode` call, the typed ones through `volcomp_decode_typed`.
 
 **zarr codec chain.** The inner codec is `{"name": "volcomp", "configuration": {"q": 8}}` inside
 `sharding_indexed` with `index_location: "end"` and `index_codecs = [bytes(little), crc32c]`, and nothing
@@ -306,6 +310,7 @@ costs dice 0.978 and MAE 4.10/255.
 cmake --preset release && cmake --build --preset release && ctest --preset release
 ./build/release/volcomp encode chunk.u8 chunk.volc --q=8                # --q=0 for lossless
 ./build/release/volcomp encode prob.u8 prob.volc --q=64 --surface       # surface chunk, threshold 128
+./build/release/volcomp encode kinds.u8 kinds.volc --labels             # label volume, exact
 ./build/release/volcomp decode chunk.volc out.u8 --smooth               # opt-in deblocking
 ./build/release/volcomp verify chunk.volc chunk.u8
 ./build/release/volcomp shard-pack chunks/ shard.bin --q=8              # chunks/z_y_x.u8
@@ -313,8 +318,8 @@ tools/fetch_corpus.sh fetch tune && ./build/release/volcomp-bench --corpus=corpu
 ```
 
 - Presets: `dev` (asan+ubsan), `release`, `bench` (`-march=native`), `fuzz` (libFuzzer targets
-  `fuzz_d_chunk`, `fuzz_rt_chunk`, `fuzz_rt_mask`, `fuzz_rt_mask_ll`, `fuzz_typed_decode`; sources in
-  [fuzz/](fuzz/)).
+  `fuzz_d_chunk`, `fuzz_rt_chunk`, `fuzz_rt_mask`, `fuzz_rt_mask_ll`, `fuzz_rt_labels`, `fuzz_rt_typed`,
+  `fuzz_typed_decode`; sources in [fuzz/](fuzz/)).
 - Requires clang or GCC with C23. On x86-64 the AVX2+FMA kernels are chosen at runtime; every target has
   plain C kernels. `-DVOLCOMP_STATIC_AVX2=ON` compiles AVX2 in without dispatch, `-DVOLCOMP_NO_AVX2=ON`
   builds the C kernels only, and `ctest` runs the golden and codec tests on both kernel sets.
@@ -340,7 +345,7 @@ tools/fetch_corpus.sh fetch tune && ./build/release/volcomp-bench --corpus=corpu
 | [docs/REVIEW_NOTES_A.md](docs/REVIEW_NOTES_A.md) | review of the predecessor codec c5d that v1.0 was built from |
 | [docs/img/](docs/img/) | viewer screenshots |
 | docs/bench/README.md | codec head-to-head benchmark, in progress |
-| [spec/format.md](spec/format.md) | the normative stream, shard and mode format (revision 5) |
+| [spec/format.md](spec/format.md) | the normative stream, shard and mode format (revision 6) |
 | [python/README.md](python/README.md) | Python binding and zarr v3 codec |
 | [web/README.md](web/README.md) | the viewer: use, layer settings, streaming, verification, limits |
 | [tools/export/README.md](tools/export/README.md) | the bulk export pipeline |

@@ -1,5 +1,5 @@
 /* volcomp CLI
- *   volcomp encode  in.u8 out.volc --q=Q
+ *   volcomp encode  in.u8 out.volc --q=Q | --labels   (--labels: a label volume, exactly, spec §16)
  *   volcomp decode  in.volc out.u8
  *   volcomp verify  in.volc ref.u8            (decode + error metrics)
  *   volcomp shard-pack DIR out.shard --q=Q    (DIR/z_y_x.u8, z,y,x in 0..7 -> zarr v3 shard)
@@ -437,7 +437,7 @@ static int surface_pool_cli(int argc, char **argv) {
   return 0;
 }
 static int usage(void) {
-  fprintf(stderr, "usage:\n  volcomp encode in.u8 out.volc --q=Q [--surface[=THR]]\n  volcomp decode in.volc out.u8 [--smooth[=S]]\n"
+  fprintf(stderr, "usage:\n  volcomp encode in.u8 out.volc --q=Q [--surface[=THR]] | --labels\n  volcomp decode in.volc out.u8 [--smooth[=S]]\n"
                   "  volcomp verify in.volc ref.u8\n  volcomp shard-pack DIR out.shard --q=Q\n"
                   "  volcomp shard-verify in.shard DIR [--samples=N]\n"
                   "  volcomp occupancy in.u8|DIR out.bin [--shape=Z,Y,X] [--factor=F] [--dilate=D] [--grid=GZ,GY,GX] [--shards] [--chunks]\n"
@@ -453,8 +453,9 @@ int main(int argc, char **argv) {
   if (argc < 4) return usage();
   const char *cmd = argv[1];
   if (!strcmp(cmd, "encode")) {
+    const bool labels = has_any_flag(argc, argv, "--labels");
     float q = parse_q(argc, argv);
-    if (q < 0) return usage();
+    if (q < 0 && !labels) return usage();
     size_t n;
     uint8_t *src = read_file(argv[2], &n);
     if (!src || n != VOLCOMP_CHUNK_VOXELS) {
@@ -465,8 +466,9 @@ int main(int argc, char **argv) {
     size_t en;
     /* --surface[=THR]: a surface chunk (mode 6) with the threshold exact; q is its flat-law step */
     int thr = has_any_flag(argc, argv, "--surface") ? 128 : (int)parse_opt(argc, argv, "--surface=", 0);
-    volcomp_status st = thr ? volcomp_surface_encode(src, q, (uint32_t)thr, enc, VOLCOMP_SURFACE_ENCODE_BOUND, &en)
-                            : volcomp_encode(src, q, enc, VOLCOMP_ENCODE_BOUND, &en);
+    volcomp_status st = labels ? volcomp_labels_encode(src, enc, VOLCOMP_ENCODE_BOUND, &en)
+                        : thr  ? volcomp_surface_encode(src, q, (uint32_t)thr, enc, VOLCOMP_SURFACE_ENCODE_BOUND, &en)
+                               : volcomp_encode(src, q, enc, VOLCOMP_ENCODE_BOUND, &en);
     if (st) {
       fprintf(stderr, "encode: %s\n", volcomp_status_string(st));
       return 3;
