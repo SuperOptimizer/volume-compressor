@@ -1,4 +1,4 @@
-# volcomp stream format, version 1 (revision 5)
+# volcomp stream format, version 1 (revision 6)
 
 Normative. A conforming decoder accepts exactly the streams described here and
 rejects everything else with `VOLCOMP_ERR_CORRUPT` (or `VOLCOMP_ERR_VERSION`
@@ -7,7 +7,7 @@ stated otherwise.
 
 ## 1. Terms and geometry
 
-- **voxel**: one `uint8` sample. A typed chunk (§14) holds **elements** of a
+- **voxel**: one `uint8` sample. A typed chunk (§14, §15) holds **elements** of a
   16- or 32-bit type instead, in the same geometry.
 - **block**: 16×16×16 voxels, the transform and random-access unit. Block
   voxel index `v = z*256 + y*16 + x`.
@@ -28,7 +28,8 @@ offset  size   field
 5       1      mode   0 = lossy DCT (this section), 1..3 = lossless (§10),
                       4 = binary mask (§11), 5 = lossless binary mask (§12),
                       6 = surface chunk (§13), 7 = typed, exact (§14),
-                      8 = typed, error-bounded (§14)
+                      8 = typed, error-bounded (§14), 9 and 10 = 7 and 8 with a
+                      predictor a block (§15), 11 = labels (§16)
 6       2      q_raw  u16, quantiser step q = q_raw / 256, 256 <= q_raw <= 65280
 8       T      frequency tables (§4.3), 10 models
 8+T     256    directory: 32 × { u32 tok_n, u32 bypass_n }
@@ -53,12 +54,23 @@ the spatially lossless binary mask chunk of §12, and changes nothing else;
 revision 4 (volcomp 1.3.0) adds mode 6, the surface chunk of §13, and changes
 nothing else; revision 5 (volcomp 1.4.0, `VOLCOMP_FORMAT_REVISION`) adds modes 7
 and 8, the typed chunks of §14 (16- and 32-bit integer and binary32 elements,
-exact and error-bounded), and changes nothing else. A writer must not emit a
+exact and error-bounded), and changes nothing else; revision 6 (volcomp 1.5.0)
+adds modes 9 and 10, typed chunks with a predictor a block (§15), and mode 11,
+the label chunk (§16), and changes nothing else. A writer must not emit a
 mode-4 chunk to a consumer that only reads revision 1, a mode-5 chunk to one
 that only reads revision 2, a mode-6 chunk to one that only reads revision 3,
-nor a mode-7 or mode-8 chunk to one that only reads revision 4; that consumer
-will refuse it cleanly rather than misread it. A revision-5 reader asked for
-`uint8` voxels from a typed chunk refuses it too (§14.8).
+a mode-7 or mode-8 chunk to one that only reads revision 4, nor a chunk of modes
+9 to 11 to one that only reads revision 5; that consumer will refuse it cleanly
+rather than misread it. A reader of revision 5 or later asked for `uint8` voxels
+from a typed chunk refuses it too (§14.8).
+
+What revision 6 adds got mode numbers of its own rather than new form bytes or
+flags in modes 1 and 7, by that rule: the mode is the one byte every reader checks
+first, in every call. The reference encoder writes the new modes only when asked
+for them by name (`volcomp_encode_typed_pred`, `volcomp_labels_encode`);
+`volcomp_encode` and `volcomp_encode_typed` write what they wrote before, byte for
+byte, so a program that is only recompiled against the newer header goes on
+serving its older readers.
 
 ## 3. Encoding pipeline (informative summary; §4–§6 are normative)
 
@@ -189,14 +201,16 @@ Tokens per block ≤ 8192; bypass bits per block ≤ 18 + 4095·(11 + 12 + 1)
 at most 10 bits per token; the bound is kept loose). Therefore the
 encoded size of any chunk is at most
 `8 + 680 + 256 + 32·(2·16·8192 + 8) + 512·12288 = 14 681 264` bytes
-(`VOLCOMP_ENCODE_BOUND`). A typed chunk (§14) has its own, smaller bound,
-`10 + 2 097 152 · S` for elements of `S` bytes (§14.7).
+(`VOLCOMP_ENCODE_BOUND`). A typed chunk (§14, §15) has its own, smaller bound,
+`10 + 2 097 152 · S` for elements of `S` bytes (§14.7); a label chunk (§16) stays
+below the lossless bound `8 + 2 097 152`.
 
 ## 9. Label chunks (removed)
 
 The separate label-chunk format (`volcomp_label.h`, with its own stream magic)
 was removed on 2026-09-30: nothing produced or consumed it. Section numbers 10
-to 13 are kept so that the references in `volcomp.h` stay valid.
+to 13 are kept so that the references in `volcomp.h` stay valid. The label chunks
+of §16 are another format, a mode of this one.
 
 ## 10. Lossless chunks (`q = 0`)
 
@@ -799,3 +813,201 @@ bytes; `tests/test_typed.c`): mode 7, 371 352 bytes (11.3x); mode 8 at `q_req`
 2 / 8 / 32, 331 989 / 224 826 / 114 396 bytes (12.6x / 18.7x / 36.7x), with a
 maximum error of exactly `q_req/2`. zstd-19 of the same raw chunk is 959 110 bytes,
 and byte-shuffled z-deltas under zstd-19 are 361 041.
+
+## 15. Typed chunks with a predictor a block (modes 9 and 10)
+
+Prediction along z alone (§14.2) leaves a field's slope in the residuals. On a
+dense winding volume, turns of some 20 voxels in steps of 1/256, that is most of
+their size. Mode 9 is mode 7 and mode 10 is mode 8 with two changes: each block
+names one of eight linear predictors, all exact on a plane but the first, and the
+contexts of DENSE residuals look at how large the residuals around are.
+
+The header is §14's with mode = 9 or 10 (dtype, form, and in mode 10 `q` under
+mode 8's rules), but the form must be 0, CODED; any other form is corrupt. A
+constant chunk and an incompressible one are written as modes 7 and 8 write them.
+Element codes (§14.1), reconstruction and the error bound (§14.6), the coded form
+with its directory, limits and tokens (§14.3) and the coding of the tables (§14.4)
+apply unchanged, except for the following.
+
+### 15.1 Predictors
+
+`W`-bit modular arithmetic as in §14.2, on the block's codes `c`. Write `n(dz,dy,dx)`
+for the code at `(z−dz, y−dy, x−dx)`; where `y − dy > 15` or `x − dx > 15` the
+coordinate is taken as 15. With `Z = n(1,0,0)`, inside the block (`z`, `y` and
+`x` all above 0) predictor `p` is
+
+```
+pred = (Z + ((Σ w[p][j] · (n(d_j) − Z) + 8) >> 4)) mod 2^W
+```
+
+where the sum is taken modulo 2^32, read as a two's-complement 32-bit integer and
+shifted arithmetically (rounding down), and
+
+```
+j         0       1       2       3       4       5       6       7        8        9        10       11       12
+d_j       (1,0,0) (0,1,0) (0,0,1) (1,1,0) (1,0,1) (0,1,1) (1,1,1) (0,1,−1) (1,0,−1) (1,−1,0) (1,1,−1) (1,−1,1) (1,−1,−1)
+
+p  0      §14.2's prediction, along z, on the whole block
+   1      16      0       16      0       −16     0  ...                            z + x − zx
+   2      16      16      0       −16     0  ...                                    z + y − zy
+   3      0       16      16      0       0       −16     0  ...                    y + x − yx
+   4      16      8       8       −8      −8      0  ...                            the mean of 1 and 2
+   5      11      11      10      −6      −5      −5      0  ...                    about the mean of 1, 2 and 3
+   6      16      16      16      −16     −16     −16     16      0  ...            z + y + x − zy − zx − yx + zyx
+   7      5       5       9       1       −2      −1      −3      3   4   3   −5   −2   −1
+```
+
+On the block's low faces predictors 1 to 7 all use what neighbours there are:
+
+```
+z = 0, y > 0, x > 0     n(0,1,0) + n(0,0,1) − n(0,1,1)
+y = 0, z > 0, x > 0     n(1,0,0) + n(0,0,1) − n(1,0,1)
+x = 0, z > 0, y > 0     n(1,0,0) + n(0,1,0) − n(1,1,0)
+one of z, y, x above 0  the code one step back along it
+z = y = x = 0           2^(W−1)
+```
+
+The residual is §14.2's `u = zigzag(c − pred)`. Prediction never crosses a block.
+
+Predictor 7 is a smoother: its weights were searched for on dense winding volumes,
+whose chunks it makes 1 to 3 % smaller than the others alone do. (On a plane it
+misses by a sixteenth of the slope along x at `x = 15`, where three of its neighbours
+are copies.) Weights fitted to each chunk by least squares gained another 1 % and
+were left out.
+
+### 15.2 The coded form
+
+As §14.3, with 58 models in place of 66. The block's mode token (model 0) is
+`mode + 4·p`: the block mode of §14.4 and the predictor, `p` ≤ 7. For CONST and RAW
+blocks, which predict nothing, `p` must be 0. Any other token is corrupt.
+
+**Models.** 0 block mode and predictor; 1..2 SPARSE runs and EOB; 3..4 SPARSE
+levels, all used as in §14.4; 5..56 DENSE residuals by context (§15.3); 57 DENSE
+residuals of a block's first row (`z = y = 0`).
+
+### 15.3 DENSE contexts
+
+Let `v(z, y, x) = min(u, 4095)` for the residuals already decoded in the block, `y`
+and `x` below 0 taken as 0 and above 15 as 15. For the residual at `(z, y, x)`,
+`z` and `y` not both 0:
+
+```
+a = 2·v(z−1, y, x) + v(z−1, y, x−1) + v(z−1, y, x+1) + v(z−1, y−1, x) + v(z−1, y+1, x)
+b = 2·v(z, y−1, x) + v(z, y−1, x−1) + v(z, y−1, x+1)
+
+s = a + b                    z > 0, y > 0
+    a + (a >> 1) + (a >> 3)  y = 0
+    (5·b) >> 1               z = 0
+
+k = floor(log2(s + 1))
+c = 0 if k = 0, else 2k − 1 + (bit k − 1 of s + 1)       0..29
+t = unzig(v(z−1, y, x)) + unzig(v(z, y−1, x))            a term outside the block is 0
+c < 11:  c += 30 if t < 0, += 41 if t > 0
+model 5 + c
+```
+
+`s` is about ten times the size of the residuals around, classed two to an octave;
+where they are small, the sign of the two straight back tells which way the next
+one leans. All of it lies a row back or more, so the 16 contexts of a row are ready
+before its first token is decoded.
+
+### 15.4 The reference encoder and notes for readers
+
+The encoder (`volcomp_encode_typed_pred`) takes for each block the predictor with
+the smallest sum of `log2(⌈u/2⌉ + 1)`. Unless the predictors halved that sum over
+the chunk, it also codes the chunk without them and keeps the smaller of the two
+streams, so a chunk on which they do not pay is the mode-7 or mode-8 stream of
+`volcomp_encode_typed`. Bounds and fallbacks are §14.6's and §14.7's.
+
+`volcomp_decode_typed`, `volcomp_decode_block_typed`, `volcomp_chunk_dtype`,
+`volcomp_is_lossless` (true for mode 9) and `volcomp_stream_q` (the stored step of
+mode 10) treat the two modes as modes 7 and 8. A block decodes from its one
+substream. A reader of revision 5 refuses both modes with `VOLCOMP_ERR_CORRUPT`.
+
+Measured on two 128-plane pieces of a dense winding volume, each a whole cross
+section of the scroll from core to rim (i32, 1/256 turn, cells of 19.2 µm; 174
+chunks, 1 459 617 792 raw bytes): mode 7, 111 489 707 bytes (2.44 bits an element); mode 9,
+81 793 216 (1.79). At `q_req` 2: mode 8, 83 239 350; mode 10, 65 190 836. On the
+field of §14.8 with its axis tilted (`tests/test_pred.c`), `u16`: mode 7, 376 651
+bytes; mode 9, 272 515. On CT values and random labels the predictors do not
+pay and the streams are modes 7 and 8. Mode 9 decodes at 0.5 to 0.6 of mode 7's
+speed and encodes at about half of it.
+
+## 16. Label chunks (mode 11)
+
+A label chunk stores 128³ `uint8` voxels exactly, for volumes whose values are
+names rather than quantities: segmentations, kinds of voxel, sets of flags. Such
+values come in regions, and a voxel is nearly always one of its neighbours' labels;
+the distance between two labels means nothing. The chunk is coded voxel by voxel
+with the range coder of the mask modes, in questions about the neighbours' labels.
+
+```
+offset  size  field
+0       8     header, mode = 11, q_raw = 0
+8       1     n − 1: the number of labels less one; n >= 2
+9       n     the labels, strictly ascending
+9 + n   P     the range-coded grid (§16.1); P >= 5
+```
+
+A list of one label or out of order is corrupt. (The reference encoder lists the
+labels that occur; a decoder does not check that they all do.) The payload ends
+where the coder ends: exact consumption as in §11.3 is normative.
+
+### 16.1 The coded form
+
+A voxel's **place** is the index of its label in the list. The 2 097 152 places are
+coded in index order, `(z·128 + y)·128 + x`, by the binary range coder of §11.3:
+32-bit `range` and `low`, renormalisation while `range < 2^24`, the leading zero byte
+and the five closing shift-low steps. Its probabilities are finer. Each context
+holds `p`, 16 bits, the chance of a **zero** bit, 32768 at first, and the number `m`
+of bits it has seen:
+
+```
+bound = (range >> 12) * ((p >> 4) | 1)
+b = 0:  range  = bound;                          p += (65535 − p) >> s
+b = 1:  low   += bound;  range -= bound;         p -= p >> s
+s     = 1 for m < 2, 2 for m < 5, 3 for m < 11, 4 for m < 22, 5 for m < 44, else 6
+```
+
+Let `n_j` be the places at the neighbours `j = 0..11` of §11.3, a neighbour outside
+the chunk having place 0, with one exception: in the plane `z = 0`, `n_2`, `n_4` and
+`n_10` are the places at `(0, −1, 0)`, `(0, −1, −1)` and `(0, −1, 1)`, one row back in
+place of one plane back. Then for the place `v` of a voxel, with `r = n_2`:
+
+1. The bit `v ≠ r`, in context `C = Σ 2^j · [n_j = r]` over `j ≠ 2`, in a table of 4096
+   contexts of its own. If it is 0, `v = r` and the voxel is done.
+2. Go through `n_0, n_1, n_9, n_10, n_11, n_3, n_4, n_5, n_6, n_7, n_8` in this order. Let `s`
+   be the first that differs from `r`. If there is one, the bit `v ≠ s` in table S,
+   at `h((m·2^16 + r·2^8 + s) + 1)`, where bit `i` of `m`, `i = 0..5`, says that the `i`-th
+   of the list equals `s`. If it is 0, `v = s` and the voxel is done.
+3. Let `t` be the first of the list that differs from both `r` and `s`. If there is
+   one, the bit `v ≠ t` in table S, at `h((s·2^16 + r·2^8 + t) + 2^24)`. If it is 0,
+   `v = t` and the voxel is done.
+4. Otherwise the `ceil(log2 n)` bits of `v` from the highest down, each in table T at
+   `h(e·2^8 + r)`, where `e` is 1 followed by the bits of `v` already coded.
+
+`h(a) = ((a · 0x9E3779B1) mod 2^32) >> 16`; tables S and T have 2^16 contexts each, and
+two uses that fall on the same one share it. A decoded place of `n` or more is
+corrupt.
+
+### 16.2 The reference encoder and notes for readers
+
+`volcomp_labels_encode` writes a chunk of one label as mode 3, and a chunk that would
+take more than 2 bits a voxel here (2^19 bytes of payload) as `volcomp_encode` writes
+it at `q = 0`: that is no label volume, §10 serves it as well and decodes far faster.
+The stream is therefore never larger than `8 + 2 097 152` bytes. `volcomp_encode` never
+writes mode 11 by itself, though it is mostly the smaller form where there are few
+values: readers of revision 5 and before could not read it, and it decodes more slowly.
+
+`volcomp_decode` and `volcomp_decode_block` read a label chunk like any other. The grid
+is one adaptive pass, so a block costs the decode of the chunk down to the block's
+last plane; exact consumption of the payload is then checked only for the lowest
+blocks. `volcomp_is_lossless` is true, `volcomp_stream_q` 0, `volcomp_chunk_dtype` `u8`. The
+coder is integer arithmetic only: every build writes and reads the same bytes.
+
+Measured on the kinds of the cells of the same two pieces (85 values: a kind in the
+low three bits and five flags; 364 904 448 voxels): `volcomp_encode` at `q = 0`,
+46 632 689 bytes (1.02 bits a voxel); mode 11, 17 085 248 (0.37); zstd-19 of the raw
+chunks, 33 064 137. On the 0/255 mask of §12.3, 256³ voxels: 165 081 bytes at `q = 0`,
+53 459 in mode 5, 49 063 in mode 11. One core decodes some 70 to 130 MB/s of the
+kinds and 300 of the mask (mode 5: 370), on a machine busy with other work.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(volcomp VERSION 1.0.0 LANGUAGES C)
+project(volcomp VERSION 1.5.0 LANGUAGES C)
 
 # volcomp is a single header (volcomp.h). This build produces only the tests,
 # the CLI, the benchmark and the fuzzers that consume it.

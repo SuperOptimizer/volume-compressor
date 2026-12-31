@@ -287,8 +287,8 @@ int main(int argc, char **argv) {
   CHECK_EQ(volcomp_typed_encode_bound(VOLCOMP_DTYPE_F32), VOLCOMP_TYPED_ENCODE_BOUND);
   CHECK_EQ(volcomp_typed_encode_bound(VOLCOMP_DTYPE_U8), 8 + (size_t)N);
   CHECK_EQ(volcomp_typed_encode_bound((volcomp_dtype)9), 0);
-  CHECK_EQ(VOLCOMP_FORMAT_REVISION, 5);
-  CHECK(!strcmp(VOLCOMP_VERSION_STRING, "1.4.0"));
+  CHECK_EQ(VOLCOMP_FORMAT_REVISION, 6);
+  CHECK(!strcmp(VOLCOMP_VERSION_STRING, "1.5.0"));
 
   /* ---- 2. exact round trips, every dtype: smooth, noise (RAW), constant, extremes ---- */
   for (size_t d = 0; d < NDT; d++) {
@@ -638,11 +638,11 @@ int main(int argc, char **argv) {
       }
     }
     free(cp);
-    /* typed modes 7 and 8 are unknown to a revision-4 reader; here a mode above 8 is */
+    /* typed modes 7 and 8 are unknown to a revision-4 reader; here a mode above 11 is */
     gen_wind(src, VOLCOMP_DTYPE_U16, 0.0);
     size_t n = 0;
     CHECK_EQ(volcomp_encode_typed(src, VOLCOMP_DTYPE_U16, 0.0f, g_enc, VOLCOMP_TYPED_ENCODE_BOUND, &n), VOLCOMP_OK);
-    g_enc[5] = 9;
+    g_enc[5] = VLL_MODE_MAX + 1;
     CHECK_EQ(volcomp_decode_typed(g_enc, n, g_dec, N * 2, VOLCOMP_DTYPE_U16), VOLCOMP_ERR_CORRUPT);
     CHECK_EQ(volcomp_decode(g_enc, n, (uint8_t *)g_dec, N), VOLCOMP_ERR_CORRUPT);
   }
