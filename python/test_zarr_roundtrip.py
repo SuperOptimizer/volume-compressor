@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Round trips through the zarr v3 codec and the bytes-level binding: uint8 (lossless, mask,
-surface, reader-side deblocking) and the typed modes (uint16 / int16 / uint32 / int32 / float32,
-exact and error-bounded).
+labels, surface, reader-side deblocking) and the typed modes (uint16 / int16 / uint32 / int32 / float32,
+exact and error-bounded, with and without a predictor a block).
 
 Needs zarr>=3 and numpy:
     uv venv /tmp/vcvenv && uv pip install --python /tmp/vcvenv/bin/python ./python[zarr]
@@ -121,6 +121,27 @@ def main():
     assert np.array_equal(zarr.open_array(store, mode="r")[:], mask)
     print(f"{'mask-lossless':>14}: {len(enc):9d} bytes ({raw / len(enc):9.1f}x)  "
           f"{8 * len(enc) / raw:.5f} bits/voxel")
+
+    print("\n-- sharded zarr v3 array, codec volcomp(mode=labels), fill value 5 --")
+    zz, yy, xx = np.ogrid[:128, :256, :384]
+    ring = np.hypot(yy + 60 - 0.3 * zz, xx - 40)
+    kinds = ((ring / 9).astype(np.uint8) % 4 + 32 * (xx > 200)).astype(np.uint8)
+    kinds[ring > 330] = 5  # outside: chunks of nothing else are stored as missing
+    kinds[:, 128:, 256:] = 5
+    store = zarr.storage.MemoryStore()
+    z = zarr.create_array(store, shape=kinds.shape, chunks=(D, D, D), shards=(1024, 1024, 1024), dtype="uint8",
+                          serializer=VolcompCodec(mode="labels"), compressors=None, fill_value=5)
+    z[:] = kinds
+    back = zarr.open_array(store, mode="r")
+    assert back.metadata.to_dict()["codecs"][0]["configuration"]["codecs"][0]["configuration"] == {"mode": "labels", "q": 0}
+    assert np.array_equal(back[:], kinds), "labels are not exact"
+    shard = next(v for k, v in store._store_dict.items() if not k.endswith("zarr.json")).to_bytes()
+    index = np.frombuffer(shard[-(512 * 16 + 4):-4], "<u8").reshape(512, 2)
+    assert (index[:, 0] != 2 ** 64 - 1).sum() == 5, "a chunk of the fill value was stored"
+    enc = vz.labels_encode(np.ascontiguousarray(kinds[:, :128, :128]).tobytes())
+    print(f"{'labels':>14}: {len(shard):9d} bytes for {kinds.size} voxels ({8 * len(shard) / kinds.size:.5f} bits/voxel), "
+          f"first chunk {len(enc)}, q = 0 {len(vz.encode(np.ascontiguousarray(kinds[:, :128, :128]).tobytes(), 0.0))}")
+    assert VolcompCodec.from_dict(VolcompCodec(mode="labels").to_dict()) == VolcompCodec(mode="labels")
 
     print("\n-- sharded zarr v3 array (1024^3 shards of 128^3 chunks), codec chain [volcomp(mode=surface)] --")
     # a smooth probability field with sheets: the kind of volume the surface mode is for
@@ -305,8 +326,32 @@ def typed():
             print(f"{name:>8} q {q:<6g}: {nbytes:9d} bytes for {a.nbytes} ({a.nbytes / nbytes:6.2f}x), "
                   f"max err {err:g}, ok={ok}")
             fails += not ok
-    # mask / surface modes are uint8 only
-    for mode in ("mask", "mask-lossless", "surface"):
+    # a predictor a block: the same bound, in a smaller chunk
+    for name, q in (("int32", 0.0), ("uint16", 8.0), ("float32", 0.01)):
+        a = winding(name, shape=shape, tilt=0.2)
+        size = {}
+        for mode in ("q", "predict"):
+            store = zarr.storage.MemoryStore()
+            z = zarr.create_array(store, shape=shape, chunks=(D, D, D), shards=(1024, 1024, 1024), dtype=name,
+                                  serializer=VolcompCodec(mode=mode, q=q), compressors=None, fill_value=0)
+            z[:] = a
+            size[mode] = sum(len(v) for k, v in store._store_dict.items() if not k.endswith("zarr.json"))
+        cfg = zarr.open_array(store, mode="r").metadata.to_dict()["codecs"][0]["configuration"]["codecs"][0]
+        assert cfg == {"name": "volcomp", "configuration": {"mode": "predict", "q": q}}, cfg
+        got = zarr.open_array(store, mode="r")[:]
+        err = float(np.abs(got.astype(np.float64) - a.astype(np.float64)).max())
+        print(f"{name:>8} q {q:<6g}: {size['predict']:9d} bytes with a predictor a block, {size['q']} without, max err {err:g}")
+        fails += not err <= q / 2
+        assert size["predict"] < size["q"]
+    assert VolcompCodec.from_dict(VolcompCodec(mode="predict", q=0.5).to_dict()) == VolcompCodec(mode="predict", q=0.5)
+    try:
+        zarr.create_array(zarr.storage.MemoryStore(), shape=(D, D, D), chunks=(D, D, D), dtype="uint8",
+                          serializer=VolcompCodec(mode="predict", q=0), fill_value=0)
+        raise SystemExit("expected mode=predict to be refused for uint8")
+    except ValueError:
+        pass
+    # mask / surface / label modes are uint8 only
+    for mode in ("mask", "mask-lossless", "surface", "labels"):
         try:
             zarr.create_array(zarr.storage.MemoryStore(), shape=(D, D, D), chunks=(D, D, D), dtype="uint16",
                               serializer=VolcompCodec(mode=mode, q=16), fill_value=0)

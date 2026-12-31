@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Standard-library check of the ctypes binding: encode/decode/decode_block/deblock
 round trips on a synthetic 128^3 chunk. Run: VOLCOMP_LIB=… python3 test_ctypes.py"""
+import array
 import math
 import os
 import random
@@ -90,10 +91,39 @@ def test_mask_lossless():
           f"({8 * len(enc) / vc.CHUNK_VOXELS:.5f} bits/voxel)")
 
 
+def test_labels_and_predict():
+    """Label chunks (mode 11) and typed chunks with a predictor a block (modes 9, 10)."""
+    src = bytearray(vc.CHUNK_VOXELS)
+    wind = array.array("i", bytes(4 * vc.CHUNK_VOXELS))
+    i = 0
+    for z in range(128):
+        for y in range(128):
+            for x in range(128):
+                r = math.hypot(y + 60 - 0.3 * z, x - 40) * 12 + 20 * math.sin(z * 0.09)
+                wind[i] = int(r)
+                src[i] = (int(r) >> 7) % 5 | (32 if x > 90 else 0)
+                i += 1
+    enc = vc.labels_encode(src)
+    assert enc[5] == 11 and vc.is_lossless(enc) and vc.stream_q(enc) == 0.0 and vc.chunk_dtype(enc) == "uint8"
+    assert vc.decode(enc) == src
+    assert vc.decode_block(enc, 5, 0, 7) == vc.decode_block(vc.encode(src, 0.0), 5, 0, 7)
+    assert len(vc.labels_encode(bytearray(vc.CHUNK_VOXELS))) == 9      # one label
+    noise = random.Random(1).randbytes(vc.CHUNK_VOXELS)
+    assert vc.labels_encode(noise) == vc.encode(noise, 0.0)            # not label-like
+    print(f"labels: {len(enc)} bytes, q = 0 {len(vc.encode(src, 0.0))}")
+    for q in (0.0, 2.0):
+        old, new = vc.encode_typed(wind, "int32", q), vc.encode_typed(wind, "int32", q, predict=True)
+        assert (old[5], new[5]) == ((7, 9) if q == 0 else (8, 10)) and vc.stream_q(new) == q
+        back = array.array("i", bytes(vc.decode_typed(new, "int32")))
+        assert max(abs(a - b) for a, b in zip(wind, back)) <= q / 2
+        print(f"int32 field, q = {q:g}: {len(new)} bytes with a predictor a block, {len(old)} without")
+
+
 def main():
     print("libvolcomp", vc.VERSION, "bound", vc.ENCODE_BOUND)
     test_mask()
     test_mask_lossless()
+    test_labels_and_predict()
     src = synth()
     for q in (2.0, 8.0, 32.0):
         enc = vc.encode(src, q)

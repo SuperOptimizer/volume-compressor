@@ -9,14 +9,16 @@
   `mask_info(bytes) -> 64 | 128 | None`,
   `mask_decode_stored(bytes) -> bytearray` (the stored grid: 64³ for the 2×
   mode, 128³ for the lossless one), and for probability maps
-  `surface_encode(bytes, q, threshold=128) -> bytes`, `surface_info(bytes)`.
-- typed chunks (format revision 5): `encode_typed(buf, dtype, q=0) -> bytes`,
+  `surface_encode(bytes, q, threshold=128) -> bytes`, `surface_info(bytes)`, and for
+  label volumes `labels_encode(bytes) -> bytes`.
+- typed chunks (format revisions 5 and 6): `encode_typed(buf, dtype, q=0, predict=False) -> bytes`,
   `decode_typed(bytes, dtype, out=None)`, `decode_block_typed(bytes, bz, by, bx, dtype)`,
   `chunk_dtype(bytes) -> "uint8" | "uint16" | ...`, `dtype_size(dtype)`,
   `typed_encode_bound(dtype)`; `dtype` is a numpy name, type or dtype.
 - `volcomp_zarr.VolcompCodec`: zarr ≥ 3 array→bytes codec registered as `"volcomp"`
   (`{"name": "volcomp", "configuration": {"q": 8}}`, or
-  `{"mode": "mask"}` / `{"mode": "mask-lossless"}` for the two mask modes),
+  `{"mode": "mask"}` / `{"mode": "mask-lossless"}` for the two mask modes,
+  `{"mode": "labels"}` for label volumes, `{"mode": "predict", "q": 0}` for sloping typed fields),
   uint8 and (through the typed modes) uint16 / int16 / uint32 / int32 / float32,
   128³ inner chunks;
   all-zero chunks are stored as missing when the array's fill value is 0.
@@ -90,10 +92,31 @@ z = zarr.create_array(store, shape=shape, chunks=(128,) * 3, shards=(1024,) * 3,
 z[:] = (winding * 256).astype("uint16")   # every element decodes within 8 of its source
 ```
 
+**A predictor a block** (`VolcompCodec(mode="predict", q=0)`) is the same with one of
+eight predictors chosen for every 16³ block (spec §15): the same bound on the error,
+0.73 of the size on dense winding volumes in `int32`, about half the speed. For smooth
+fields with a slope; where it does not pay, a chunk is stored as without it. uint8
+arrays refuse it.
+
+**Label mode** (`VolcompCodec(mode="labels")`) stores uint8 volumes of few values that
+lie in regions, exactly (spec §16): segmentations, kinds, bit flags. `q` is ignored. On
+the kinds of a dense winding volume it takes 0.37 of the bytes of `q=0`, and it decodes
+some 100 MB/s a core. A fill value other than 0 works as well: chunks of it alone are
+stored as missing.
+
+```python
+g = zarr.create_group("winding.zarr")
+kw = dict(shape=shape, chunks=(128,) * 3, shards=(1024,) * 3, compressors=None)
+g.create_array("winding", dtype="int32", fill_value=0, serializer=VolcompCodec(mode="predict", q=0), **kw)
+g.create_array("kinds", dtype="uint8", fill_value=5, serializer=VolcompCodec(mode="labels"), **kw)
+```
+
+Reading either needs nothing but volcomp 1.5.0 or later; an older one refuses the chunks.
+
 `python/test_zarr_roundtrip.py` exercises the codec class itself (zarr ≥ 3 and
 numpy required): lossless round trips through both the bytes API and a zarr v3
 array on an all-zero chunk, a 3-class mask, a smooth SDF-like chunk and random
-noise, the mask and surface modes, and the typed modes for every dtype, exact and
+noise, the mask, label and surface modes, and the typed modes for every dtype, exact and
 error-bounded, in sharded arrays.
 
 ```sh

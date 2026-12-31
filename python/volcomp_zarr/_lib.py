@@ -12,7 +12,7 @@ MASK_VOXELS = MASK_DIM ** 3
 MASK_LL_DIM = CHUNK_DIM  # a mode-5 (lossless) mask chunk stores the chunk itself
 MASK_LL_VOXELS = CHUNK_VOXELS
 STATUS = ["OK", "ERR_ARG", "ERR_CORRUPT", "ERR_VERSION", "ERR_NOMEM", "ERR_SHORT_BUF"]
-# element types (volcomp_dtype), by numpy name; uint8 is the u8 modes 0..6, the rest the typed modes 7 and 8
+# element types (volcomp_dtype), by numpy name; uint8 is the u8 modes 0..6 and 11, the rest the typed modes 7 to 10
 DTYPES = {"uint8": 0, "uint16": 1, "int16": 2, "uint32": 3, "int32": 4, "float32": 5}
 DTYPE_NAMES = {v: k for k, v in DTYPES.items()}
 
@@ -73,6 +73,9 @@ _L.volcomp_shim_mask_encode_lossless.restype = ctypes.c_int
 _L.volcomp_shim_mask_encode_lossless.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
                                                  ctypes.POINTER(ctypes.c_size_t)]
 _L.volcomp_shim_mask_ll_bound.restype = ctypes.c_size_t
+_L.volcomp_shim_labels_encode.restype = ctypes.c_int
+_L.volcomp_shim_labels_encode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                          ctypes.POINTER(ctypes.c_size_t)]
 _L.volcomp_shim_surface_bound.restype = ctypes.c_size_t
 _L.volcomp_shim_surface_encode.restype = ctypes.c_int
 _L.volcomp_shim_surface_encode.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_uint, ctypes.c_void_p,
@@ -89,6 +92,8 @@ _L.volcomp_shim_typed_encode_bound.argtypes = [ctypes.c_int]
 _L.volcomp_shim_encode_typed.restype = ctypes.c_int
 _L.volcomp_shim_encode_typed.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_void_p,
                                          ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+_L.volcomp_shim_encode_typed_pred.restype = ctypes.c_int
+_L.volcomp_shim_encode_typed_pred.argtypes = _L.volcomp_shim_encode_typed.argtypes
 _L.volcomp_shim_decode_typed.restype = ctypes.c_int
 _L.volcomp_shim_decode_typed.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
                                          ctypes.c_int]
@@ -103,6 +108,7 @@ _L.volcomp_shim_deblock.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_s
 VERSION = _L.volcomp_shim_version().decode()
 ENCODE_BOUND = _L.volcomp_shim_encode_bound()
 MASK_LL_BOUND = _L.volcomp_shim_mask_ll_bound()  # 9 + 128^3/8 = 262 153
+LABELS_BOUND = 8 + CHUNK_VOXELS  # a label chunk falls back to the lossless mode, raw + 8 bytes at worst
 SURFACE_BOUND = _L.volcomp_shim_surface_bound()
 SURFACE_THRESHOLD = 128  # the default exact threshold of a surface chunk: u8 >= 128 is p >= 0.5
 TYPED_ENCODE_BOUND = _L.volcomp_shim_typed_encode_bound(5)  # 10 + 128^3 * 4: the largest typed chunk
@@ -199,6 +205,23 @@ def mask_encode_lossless(src):
     out = ctypes.create_string_buffer(ENCODE_BOUND)
     got = ctypes.c_size_t()
     _check(_L.volcomp_shim_mask_encode_lossless(p, out, ENCODE_BOUND, ctypes.byref(got)))
+    return out.raw[: got.value]
+
+
+def labels_encode(src):
+    """src: 128^3 z-major uint8 bytes-like -> a volcomp LABEL chunk (mode 11), exact.
+
+    For volumes of few values that lie in regions: segmentations, kinds of voxel, bit
+    flags. Mostly far smaller than encode(src, 0), and slower to decode. A chunk that is
+    not label-like (over 2 bits a voxel) comes back as encode(src, 0) has it. `decode`
+    reads it like any other chunk; libvolcomp before 1.5.0 refuses it.
+    """
+    p, n, keep = _buf(src)
+    if n != CHUNK_VOXELS:
+        raise VolcompError(f"source must be {CHUNK_VOXELS} bytes, got {n}")
+    out = ctypes.create_string_buffer(LABELS_BOUND)
+    got = ctypes.c_size_t()
+    _check(_L.volcomp_shim_labels_encode(p, out, LABELS_BOUND, ctypes.byref(got)))
     return out.raw[: got.value]
 
 
@@ -314,7 +337,7 @@ def typed_encode_bound(dtype):
     return _L.volcomp_shim_typed_encode_bound(_dtype_code(dtype))
 
 
-def encode_typed(src, dtype, q=0.0):
+def encode_typed(src, dtype, q=0.0, predict=False):
     """src: 128^3 z-major elements of `dtype` in host byte order (bytes-like, e.g. a C-contiguous
     numpy array) -> a volcomp TYPED chunk.
 
@@ -322,6 +345,8 @@ def encode_typed(src, dtype, q=0.0):
     q = 0 (Q_LOSSLESS) is exact (mode 7); q > 0 is error-bounded (mode 8): every element
     decodes within q / 2 of its source. An integer dtype uses the step floor(q) (< 2: exact);
     a chunk mode 8 cannot represent (NaN or infinity, out-of-range steps) is stored exactly.
+    predict=True chooses a predictor for every block (modes 9 and 10): smaller for smooth
+    fields with a slope, such as winding numbers; libvolcomp before 1.5.0 refuses it.
     """
     code = _dtype_code(dtype)
     p, n, keep = _buf(src)
@@ -331,7 +356,8 @@ def encode_typed(src, dtype, q=0.0):
     cap = _L.volcomp_shim_typed_encode_bound(code)
     out = ctypes.create_string_buffer(cap)
     got = ctypes.c_size_t()
-    _check(_L.volcomp_shim_encode_typed(p, code, q, out, cap, ctypes.byref(got)))
+    enc = _L.volcomp_shim_encode_typed_pred if predict else _L.volcomp_shim_encode_typed
+    _check(enc(p, code, q, out, cap, ctypes.byref(got)))
     return out.raw[: got.value]
 
 
