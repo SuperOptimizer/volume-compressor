@@ -1,4 +1,4 @@
-/* Hostile-input fuzzer for typed chunks (spec/format.md §14): arbitrary bytes must
+/* Hostile-input fuzzer for typed chunks (spec/format.md §14, §15): arbitrary bytes must
  * never crash volcomp_decode_typed / volcomp_decode_block_typed, whatever dtype the
  * stream claims, and whenever the whole chunk decodes, every block decode must
  * equal the corresponding region of it. */
