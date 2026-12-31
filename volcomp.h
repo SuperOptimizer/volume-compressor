@@ -220,7 +220,7 @@ static inline volcomp_status volcomp_mask_decode_stored(const void *restrict enc
  * `volcomp_decode` reads it like any other chunk; volcomp_decode_block decodes the
  * chunk down to the block's last plane. On the kinds of a dense winding volume (85
  * values): 0.37 bits a voxel, where q = 0 takes 1.02; it decodes some 100 MB/s a core,
- * a quarter to a fifth of q = 0's speed. One VOLCOMP_MALLOC of scratch each way.
+ * a fifth to a seventh of q = 0's speed. One VOLCOMP_MALLOC of scratch each way.
  * volcomp_encode at q = 0 never picks it, so that readers older than 1.5.0 go on
  * reading what it writes. */
 static inline volcomp_status volcomp_labels_encode(const uint8_t *restrict src_zyx, void *restrict dst,
