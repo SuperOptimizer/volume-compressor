@@ -219,8 +219,8 @@ static inline volcomp_status volcomp_mask_decode_stored(const void *restrict enc
  * q = 0 instead, so the stream is never larger than 8 + VOLCOMP_CHUNK_VOXELS.
  * `volcomp_decode` reads it like any other chunk; volcomp_decode_block decodes the
  * chunk down to the block's last plane. On the kinds of a dense winding volume (85
- * values): 0.37 bits a voxel, where q = 0 takes 1.02; it decodes some 100 MB/s a core,
- * a fifth to a seventh of q = 0's speed. One VOLCOMP_MALLOC of scratch each way.
+ * values): 0.37 bits a voxel, where q = 0 takes 1.02; it decodes at 100 to 300 MB/s a
+ * core (docs/measured.md). One VOLCOMP_MALLOC of scratch each way.
  * volcomp_encode at q = 0 never picks it, so that readers older than 1.5.0 go on
  * reading what it writes. */
 static inline volcomp_status volcomp_labels_encode(const uint8_t *restrict src_zyx, void *restrict dst,
@@ -309,7 +309,7 @@ static inline volcomp_status volcomp_encode_typed(const void *restrict src_zyx, 
  * distances, depths). Same arguments, bound on the error, largest size and readers
  * (volcomp_decode_typed, volcomp_decode_block_typed). A chunk on which that does not pay
  * is written as volcomp_encode_typed writes it. On a dense winding volume (i32, 1/256
- * turn): 0.73 of mode 7's bytes; encoding and decoding take about twice as long.
+ * turn): 0.73 of mode 7's bytes; encoding takes about twice as long.
  * Readers older than 1.5.0 refuse modes 9 and 10. */
 static inline volcomp_status volcomp_encode_typed_pred(const void *restrict src_zyx, volcomp_dtype dt, float q,
                                                        void *restrict dst, size_t dst_cap, size_t *out_n);
@@ -1091,9 +1091,9 @@ __attribute__((always_inline)) static inline uint32_t vf_level_ctx(uint32_t pos,
 /* ---- entropy coder: tANS (FSE), 10-bit tables, 2 interleaved lanes ---- */
 /* tANS (FSE-style) tables. Decoder: state in [0,SCALE); entry gives symbol,
  * bit count and the new-state base. */
-typedef struct vf_dentry {
+typedef struct vf_dentry { /* (in this order: vp_dense_avx2 reads an entry as one word) */
+  uint8_t nb, sym;
   uint16_t ns;
-  uint8_t sym, nb;
 } vf_dentry;
 typedef struct vf_model {
   uint16_t freq[VF_NTOK_MAX];
@@ -4056,12 +4056,167 @@ static uint64_t vp_cost(const uint32_t *restrict u) {
   }
   return n;
 }
+#if VF_HAVE_AVX2
+/* The same for codes near the middle of their range, as counts and windings are. Codes are counted
+ * from the middle (a predictor's weights add up to one), without a mask: exact as long as every
+ * residual and every code so counted stays below VP_NEAR, for then no sum leaves 32 bits. What does
+ * not wait for x - 1 is summed up for the whole row, and a multiplication, a sum and a shift a voxel
+ * are left. The rows go in waves, y + 2 z in turn: a row needs only rows of earlier waves, the last
+ * of them several rows back, so none that is still on its way to memory. */
+#define VP_NEAR (1u << 22)
+typedef struct vp_v2 {
+  __m256i a, b; /* a row: x = 0..7 and 8..15 */
+} vp_v2;
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline vp_v2 vp_get2(const uint32_t *p) {
+  const vp_v2 v = {_mm256_loadu_si256((const __m256i *)p), _mm256_loadu_si256((const __m256i *)(p + 8))};
+  return v;
+}
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline void vp_put2(uint32_t *p, vp_v2 v) {
+  _mm256_storeu_si256((__m256i *)p, v.a);
+  _mm256_storeu_si256((__m256i *)(p + 8), v.b);
+}
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline __m256i vp_unzz8(__m256i u) {
+  const __m256i one = _mm256_set1_epi32(1);
+  return _mm256_xor_si256(_mm256_srli_epi32(u, 1), _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_and_si256(u, one)));
+}
+/* the sums of a row from its left end on, l before it */
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline __m256i vp_sums8(__m256i v, __m256i l) {
+  v = _mm256_add_epi32(v, _mm256_slli_si256(v, 4));
+  v = _mm256_add_epi32(v, _mm256_slli_si256(v, 8));
+  const __m256i low = _mm256_permute2x128_si256(v, v, 0x08); /* 0 and the low half */
+  return _mm256_add_epi32(_mm256_add_epi32(v, _mm256_shuffle_epi32(low, 0xff)), l);
+}
+/* What does not wait for x - 1, eight voxels of a row off the low faces, e their residuals: a function a
+ * predictor, with its row of VP_W written out (as one function, with the weights picked as constants, mcc of
+ * December 2026 left the sums out). 5 to 7 in sixteenths, with the half; 4 in halves, for its weights are all of 8. */
+#define VP_AT(k) _mm256_loadu_si256((const __m256i *)(r - (k)))
+#define VP_ADD _mm256_add_epi32
+#define VP_SUB _mm256_sub_epi32
+#define VP_SUM(name) __attribute__((always_inline)) VF_TARGET_AVX2 static inline __m256i name(const uint32_t *r, __m256i e)
+VP_SUM(vp_sum1) { return VP_SUB(VP_ADD(e, VP_AT(289)), VP_AT(290)); }
+VP_SUM(vp_sum2) { return VP_ADD(VP_ADD(e, VP_AT(289)), VP_SUB(VP_AT(17), VP_AT(306))); }
+VP_SUM(vp_sum3) { return VP_SUB(VP_ADD(e, VP_AT(17)), VP_AT(18)); }
+VP_SUM(vp_sum4) {
+  const __m256i two = VP_ADD(e, VP_AT(289)), one = VP_SUB(VP_SUB(VP_AT(17), VP_AT(306)), VP_AT(290));
+  return VP_ADD(VP_ADD(VP_ADD(two, two), one), _mm256_set1_epi32(1));
+}
+VP_SUM(vp_sum5) {
+  const __m256i zy = VP_AT(306), five = VP_ADD(VP_ADD(zy, VP_AT(290)), VP_AT(18));
+  const __m256i s = VP_ADD(_mm256_slli_epi32(e, 4), VP_SUB(_mm256_set1_epi32(8), zy));
+  return VP_SUB(VP_ADD(s, _mm256_mullo_epi32(VP_ADD(VP_AT(289), VP_AT(17)), _mm256_set1_epi32(11))),
+                VP_ADD(five, _mm256_slli_epi32(five, 2)));
+}
+VP_SUM(vp_sum6) {
+  return VP_ADD(VP_SUB(VP_ADD(VP_ADD(e, VP_AT(289)), VP_SUB(VP_AT(17), VP_AT(306))), VP_ADD(VP_AT(290), VP_AT(18))), VP_AT(307));
+}
+VP_SUM(vp_sum7) {
+  const __m256i five = VP_SUB(VP_ADD(VP_AT(289), VP_AT(17)), VP_AT(305)), three = VP_SUB(VP_ADD(VP_AT(16), VP_AT(272)), VP_AT(307));
+  const __m256i two = VP_SUB(VP_ADD(three, _mm256_slli_epi32(VP_AT(288), 1)), VP_ADD(VP_AT(290), VP_AT(273)));
+  __m256i s = VP_ADD(_mm256_slli_epi32(e, 4), _mm256_set1_epi32(8));
+  s = VP_ADD(s, VP_SUB(VP_SUB(VP_AT(306), VP_AT(18)), VP_AT(271)));
+  s = VP_ADD(s, VP_ADD(five, _mm256_slli_epi32(five, 2)));
+  return VP_ADD(s, VP_ADD(three, _mm256_slli_epi32(two, 1)));
+}
+#undef VP_SUM
+/* a row's first voxel, for its x - 1 is missing; and the row from its sums: x - 1 not used, added whole, or a part of it */
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline __m256i vp_first(const uint32_t *r, uint32_t u, __m256i s) {
+  return _mm256_blend_epi32(s, _mm256_castsi128_si256(_mm_cvtsi32_si128((int)(r[-289] + r[-17] - r[-306] + VT_UNZZ(u)))), 1);
+}
+#define VP_LAST(v) _mm256_permutevar8x32_epi32(v, _mm256_set1_epi32(7))
+#define VP_ENDS_WITHOUT(k) s.a = vp_first(r, q[0], s.a), vp_put2(r, s);
+#define VP_ENDS_WHOLE(k) s.a = vp_sums8(vp_first(r, q[0], s.a), _mm256_setzero_si256()), s.b = vp_sums8(s.b, VP_LAST(s.a)), vp_put2(r, s);
+#define VP_ENDS_PART(k, shift)                                                                                        \
+  int32_t h[16], l = (int32_t)(r[-289] + r[-17] - r[-306] + VT_UNZZ(q[0]));                                           \
+  _mm256_storeu_si256((__m256i *)h, s.a), _mm256_storeu_si256((__m256i *)(h + 8), s.b);                               \
+  r[0] = (uint32_t)l;                                                                                                 \
+  for (uint32_t x = 1; x < 16; x++) r[x] = (uint32_t)(l = (h[x] + (k) * l) >> (shift));
+#define VP_ENDS_HALF(k) VP_ENDS_PART(1, 1)
+#define VP_ENDS_16TH(k) VP_ENDS_PART(k, 4)
+/* a row on a low face: the row there is, by its steps, or none */
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline void vp_face(uint32_t *r, vp_v2 s, uint32_t z, uint32_t y) {
+  if (z || y) {
+    const uint32_t *o = r - (z ? VP_PLANE : VP_ROW);
+    const vp_v2 n = vp_get2(o);
+    const __m256i m = _mm256_loadu_si256((const __m256i *)(o + 7));
+    const __m256i k = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(n.a, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)), _mm256_setzero_si256(), 1);
+    s.a = VP_ADD(s.a, VP_SUB(n.a, k)), s.b = VP_ADD(s.b, VP_SUB(n.b, m));
+  }
+  s.a = vp_sums8(s.a, _mm256_setzero_si256()), s.b = vp_sums8(s.b, VP_LAST(s.a));
+  vp_put2(r, s);
+}
+#define VP_NEAR_P(name, SUM, ENDS, k)                                                                                 \
+  __attribute__((noinline)) VF_TARGET_AVX2 static void name(uint32_t *restrict v, const uint32_t *restrict u) {       \
+    for (uint32_t t = 0; t < 46u; t++)                                                                                \
+      for (uint32_t z = t > 15u ? (t - 14u) / 2u : 0u; z < 16u && 2u * z <= t; z++) {                                 \
+        const uint32_t y = t - 2u * z, *q = u + (z * 16u + y) * 16u;                                                  \
+        uint32_t *r = v + z * VP_PLANE + y * VP_ROW;                                                                  \
+        vp_v2 s = vp_get2(q);                                                                                         \
+        s.a = vp_unzz8(s.a), s.b = vp_unzz8(s.b);                                                                     \
+        if (z && y) {                                                                                                 \
+          s.a = SUM(r, s.a), s.b = SUM(r + 8, s.b);                                                                   \
+          ENDS(k)                                                                                                     \
+        } else {                                                                                                      \
+          vp_face(r, s, z, y);                                                                                        \
+        }                                                                                                             \
+        r[16] = r[15];                                                                                                \
+        if (y == 15) memcpy(r + VP_ROW, r, VP_ROW * sizeof *r);                                                       \
+      }                                                                                                               \
+  }
+VP_NEAR_P(vp_near1, vp_sum1, VP_ENDS_WHOLE, 16)
+VP_NEAR_P(vp_near2, vp_sum2, VP_ENDS_WITHOUT, 0)
+VP_NEAR_P(vp_near3, vp_sum3, VP_ENDS_WHOLE, 16)
+VP_NEAR_P(vp_near4, vp_sum4, VP_ENDS_HALF, 8)
+VP_NEAR_P(vp_near5, vp_sum5, VP_ENDS_16TH, 10)
+VP_NEAR_P(vp_near6, vp_sum6, VP_ENDS_WHOLE, 16)
+VP_NEAR_P(vp_near7, vp_sum7, VP_ENDS_16TH, 9)
+#undef VP_NEAR_P
+#undef VP_ENDS_16TH
+#undef VP_ENDS_HALF
+#undef VP_ENDS_PART
+#undef VP_ENDS_WHOLE
+#undef VP_ENDS_WITHOUT
+#undef VP_LAST
+#undef VP_SUB
+#undef VP_ADD
+#undef VP_AT
+/* false: a value is too large, and c is of no use */
+__attribute__((noinline)) VF_TARGET_AVX2 static bool vp_rebuild_near(uint32_t *restrict c, const uint32_t *restrict u, uint32_t w,
+                                                                     uint32_t p) {
+  const uint32_t mid = 1u << (w - 1u), near = w == 32u ? VP_NEAR : mid;
+  uint32_t pad[VP_PADDED + 1u], *v = pad + 1; /* a row's first neighbours may lie one before the block: read, not used */
+  __m256i far = _mm256_setzero_si256();
+  for (uint32_t i = 0; i < VF_BLKV; i += 8) far = _mm256_or_si256(far, _mm256_loadu_si256((const __m256i *)(u + i)));
+  if (!_mm256_testz_si256(far, _mm256_set1_epi32(-(int32_t)VP_NEAR))) return false;
+  pad[0] = 0;
+  switch (p) {
+  case 1: vp_near1(v, u); break;
+  case 2: vp_near2(v, u); break;
+  case 3: vp_near3(v, u); break;
+  case 4: vp_near4(v, u); break;
+  case 5: vp_near5(v, u); break;
+  case 6: vp_near6(v, u); break;
+  default: vp_near7(v, u); break;
+  }
+  const __m256i vn = _mm256_set1_epi32((int32_t)near), vm = _mm256_set1_epi32((int32_t)mid);
+  far = _mm256_setzero_si256();
+  for (uint32_t i = 0; i < 256; i++) {
+    vp_v2 r = vp_get2(v + (i >> 4) * VP_PLANE + (i & 15u) * VP_ROW);
+    far = _mm256_or_si256(far, _mm256_or_si256(_mm256_add_epi32(r.a, vn), _mm256_add_epi32(r.b, vn)));
+    r.a = _mm256_add_epi32(r.a, vm), r.b = _mm256_add_epi32(r.b, vm);
+    vp_put2(c + i * 16u, r);
+  }
+  return _mm256_testz_si256(far, _mm256_set1_epi32(-(int32_t)(2u * near)));
+}
+#endif
 /* the codes of a block from its residuals */
 static void vp_rebuild(uint32_t *restrict c, const uint32_t *restrict u, uint32_t w, uint32_t p) {
   if (p == 0) {
     vt_rebuild(c, u, w);
     return;
   }
+#if VF_HAVE_AVX2
+  if (vf_use_avx2() && vp_rebuild_near(c, u, w, p)) return;
+#endif
   uint32_t v[VP_PADDED];
   VP_EACH(vp_rebuild_p, v, u, w)
   for (uint32_t i = 0; i < 256; i++) memcpy(c + i * 16u, v + (i >> 4) * VP_PLANE + (i & 15u) * VP_ROW, 16 * sizeof *c);
@@ -4172,6 +4327,7 @@ typedef struct vt_coded { /* the CODED form's tables and directory (~290 KB: kep
   vf_model models[VT_NMODELS];
   uint32_t tok_n[VF_NSUB], byp_n[VF_NSUB], off[VF_NSUB + 1];
   const uint8_t *subs;
+  const vf_dentry *dt[VT_NMODELS]; /* the models' decoding tables */
 } vt_coded;
 
 static inline bool vt_is_typed(uint32_t mode) { return mode >= VLL_MODE_TYPED && mode <= VLL_MODE_PRED_Q; }
@@ -4223,6 +4379,7 @@ static volcomp_status vt_parse_coded(const vt_hdr *h, vt_coded *p) {
   p->off[VF_NSUB] = (uint32_t)sum;
   if ((uint64_t)(c.end - c.p) != sum) return VOLCOMP_ERR_CORRUPT; /* exact accounting */
   p->subs = c.p;
+  for (uint32_t m = 0; m < VT_NMODELS; m++) p->dt[m] = p->models[m].dt;
   return VOLCOMP_OK;
 }
 
@@ -4244,100 +4401,368 @@ static void vt_scatter(uint8_t *restrict dst, uint32_t es, uint32_t bi, const ui
       vt_store_row(dst + vf_row_off(bz, by, bx, z, y) * es, es, bits + (z * 16u + y) * 16u);
 }
 
+/* a substream while it is read, and the block it is at */
+typedef struct vt_lane {
+  vf_rdec rd;
+  vf_bitr br;
+  uint32_t bi, end, pr; /* block, the block after the substream's last, and its predictor */
+  uint32_t c[VF_BLKV], u[VF_BLKV];
+  uint16_t ctx[VP_CTX]; /* modes 9 and 10 */
+} vt_lane;
+static bool vt_lane_init(vt_lane *l, const vt_coded *p, uint32_t s) {
+  const uint8_t *rb = p->subs + p->off[s];
+  vf_br_init(&l->br, rb + p->tok_n[s], p->byp_n[s]);
+  l->bi = s * VF_BLOCKS_PER_SUB;
+  l->end = l->bi + VF_BLOCKS_PER_SUB;
+  return vf_rdec_init(&l->rd, rb, p->tok_n[s]);
+}
+static inline bool vt_lane_finished(const vt_lane *l) { return vf_rdec_finished(&l->rd) && vf_br_finished(&l->br); }
+
+/* one DENSE residual */
+__attribute__((always_inline)) static inline bool vt_dense1(vt_lane *l, const vt_coded *p, uint32_t m, uint32_t tokmax, uint32_t *u) {
+  const int t = vf_rdec_get(&l->rd, &p->models[m]);
+  return t >= 0 && (uint32_t)t <= tokmax && vll_hyb_read(&l->br, (uint32_t)t, u);
+}
+#if VF_HAVE_AVX2
+/* A bit stream by the place of its next bit, for loops that read far from its end: eight bytes from
+ * there on hold 57 bits or more. */
+__attribute__((always_inline)) static inline uint64_t vt_bits_at(const uint8_t *restrict buf, size_t at) {
+  uint64_t w;
+  memcpy(&w, buf + (at >> 3), 8);
+  return w >> (at & 7u);
+}
+static inline size_t vt_bits_from(const vf_bitr *r) { return r->pos * 8u - r->nbits; }
+static inline void vt_bits_to(vf_bitr *r, size_t at) {
+  r->pos = (at + 7u) >> 3;
+  r->nbits = (uint32_t)(r->pos * 8u - at);
+  r->acc = r->nbits ? (uint64_t)(r->buf[r->pos - 1u] >> (8u - r->nbits)) : 0u;
+}
+/* DENSE blocks of modes 9 and 10, of two substreams together. Within a stream each token waits for the two before
+ * it, and each row for the row before it, whose residuals its models come from. So the tokens of the two streams go
+ * in turn, and a row stays in registers from its tokens to the models of the next one: written to memory in one
+ * width and read in another, it would wait for that as well. */
+typedef struct vp_rows { /* two planes, this one and the last: residuals as the contexts take them, rows -1 to 16 */
+  _Alignas(32) uint16_t q[2][18][16];
+  uint16_t h[2][16][16]; /* 2 straight and 1 beside */
+  int16_t s[2][16][16];  /* with their signs */
+} vp_rows;
+typedef struct vp_row { /* the row before */
+  __m256i h, s;
+} vp_row;
+#define VP_GET(a) _mm256_loadu_si256((const __m256i *)(a))
+#define VP_PUT(a, v) _mm256_storeu_si256((__m256i *)(a), v)
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline __m128i vp_models_avx2(const vp_rows *restrict w, vp_row b, uint32_t z,
+                                                                                   uint32_t y) {
+  const uint32_t o = ~z & 1u;
+  __m256i s, t;
+  if (z) {
+    s = _mm256_add_epi16(VP_GET(w->h[o][y]), _mm256_add_epi16(VP_GET(w->q[o][y]), VP_GET(w->q[o][y + 2u])));
+    t = VP_GET(w->s[o][y]);
+    if (y)
+      s = _mm256_add_epi16(s, b.h), t = _mm256_add_epi16(t, b.s);
+    else
+      s = _mm256_add_epi16(s, _mm256_add_epi16(_mm256_srli_epi16(s, 1), _mm256_srli_epi16(s, 3)));
+  } else {
+    s = _mm256_add_epi16(_mm256_slli_epi16(b.h, 1), _mm256_srli_epi16(b.h, 1)); /* 5 h / 2 */
+    t = b.s;
+  }
+  const __m256i one = _mm256_set1_epi32(1), none = _mm256_setzero_si256();
+  __m256i c0 = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(s)), one);
+  __m256i c1 = _mm256_add_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(s, 1)), one);
+  c0 = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(c0)), 22);
+  c1 = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(c1)), 22);
+  __m256i c = _mm256_permute4x64_epi64(_mm256_packs_epi32(c0, c1), 0xd8);
+  c = _mm256_max_epi16(_mm256_sub_epi16(c, _mm256_set1_epi16(255)), none);
+  const __m256i lean = _mm256_or_si256(_mm256_and_si256(_mm256_cmpgt_epi16(none, t), _mm256_set1_epi16((int16_t)VP_NCLS)),
+                                       _mm256_and_si256(_mm256_cmpgt_epi16(t, none), _mm256_set1_epi16((int16_t)(VP_NCLS + VP_NSGN))));
+  c = _mm256_add_epi16(_mm256_add_epi16(c, _mm256_set1_epi16((int16_t)VP_M_DENSE)),
+                       _mm256_and_si256(_mm256_cmpgt_epi16(_mm256_set1_epi16((int16_t)VP_NSGN), c), lean));
+  return _mm_packus_epi16(_mm256_castsi256_si128(c), _mm256_extracti128_si256(c, 1));
+}
+/* a finished row of residuals */
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline vp_row vp_finish_avx2(vp_rows *restrict w, vp_v2 u, uint32_t z, uint32_t y) {
+  const __m256i cap = _mm256_set1_epi32((int32_t)VP_CAP);
+  const __m256i q = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_min_epu32(u.a, cap), _mm256_min_epu32(u.b, cap)), 0xd8);
+  /* the neighbours to the right and to the left, the row's ends repeated */
+  const __m256i high = _mm256_permute4x64_epi64(q, 0xee), low = _mm256_permute4x64_epi64(q, 0x44);
+  const __m256i right = _mm256_alignr_epi8(_mm256_blend_epi32(high, _mm256_srli_si256(q, 14), 0xf0), q, 2);
+  const __m256i left = _mm256_alignr_epi8(q, _mm256_blend_epi32(low, _mm256_slli_si256(q, 14), 0x0f), 14);
+  vp_row b;
+  b.h = _mm256_add_epi16(_mm256_add_epi16(q, q), _mm256_add_epi16(left, right));
+  b.s = _mm256_xor_si256(_mm256_srli_epi16(q, 1), _mm256_sub_epi16(_mm256_setzero_si256(), _mm256_and_si256(q, _mm256_set1_epi16(1))));
+  const uint32_t o = z & 1u;
+  VP_PUT(w->q[o][y + 1u], q);
+  if (y == 0) VP_PUT(w->q[o][0], q);
+  if (y == 15) VP_PUT(w->q[o][17], q);
+  VP_PUT(w->h[o][y], b.h);
+  VP_PUT(w->s[o][y], b.s);
+  return b;
+}
+/* eight values from their tokens, *at the place of their further bits; false: these are more than one word holds */
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline bool vp_values_avx2(const uint8_t *restrict buf, size_t *restrict at,
+                                                                                __m256i *restrict u) {
+  const __m256i t = *u, big = _mm256_cmpgt_epi32(t, _mm256_set1_epi32((int32_t)VLL_NLIT - 1)), one = _mm256_set1_epi32(1);
+  const __m256i k = _mm256_and_si256(big, _mm256_sub_epi32(t, _mm256_set1_epi32((int32_t)VLL_NLIT - 4)));
+  const __m256i to = vp_sums8(k, _mm256_setzero_si256()), from = _mm256_sub_epi32(to, k);
+  const uint32_t n = (uint32_t)_mm_extract_epi32(_mm256_extracti128_si256(to, 1), 3);
+  if (n > 57u) return false;
+  const __m256i w = _mm256_set1_epi64x((long long)vt_bits_at(buf, *at));
+  const __m256i even = _mm256_srlv_epi64(w, _mm256_and_si256(from, _mm256_set1_epi64x(0xffffffffll)));
+  const __m256i odd = _mm256_slli_epi64(_mm256_srlv_epi64(w, _mm256_srli_epi64(from, 32)), 32);
+  const __m256i high = _mm256_sllv_epi32(one, k);
+  const __m256i v = _mm256_or_si256(high, _mm256_and_si256(_mm256_blend_epi32(even, odd, 0xaa), _mm256_sub_epi32(high, one)));
+  *u = _mm256_blendv_epi8(t, v, big);
+  *at += n;
+  return true;
+}
+/* the DENSE blocks that n substreams (1 or 2) are at */
+__attribute__((always_inline)) VF_TARGET_AVX2 static inline bool vp_dense_avx2(vt_lane *restrict *l, uint32_t n, const vt_coded *restrict p,
+                                                                               uint32_t tokmax) {
+  const bool two = n == 2u;
+  vt_lane *const la = l[0], *const lb = l[two];
+  const vf_dentry *const *restrict dt = p->dt;
+  vp_rows w[2];
+  vp_row ba = {_mm256_setzero_si256(), _mm256_setzero_si256()}, bb = ba;
+  size_t pa = vt_bits_from(&la->rd.br), pb = vt_bits_from(&lb->rd.br), va = vt_bits_from(&la->br), vb = vt_bits_from(&lb->br);
+  uint32_t a0 = la->rd.x[la->rd.k], a1 = la->rd.x[la->rd.k ^ 1u], b0 = lb->rd.x[lb->rd.k], b1 = lb->rd.x[lb->rd.k ^ 1u];
+  __m256i bad = _mm256_setzero_si256();
+  const __m256i most = _mm256_set1_epi32((int32_t)tokmax);
+/* a row takes 20 bytes of tokens and 15 of further bits at most here, and eight are read at a time */
+#define VP_FAR(r, at, bytes) ((r).n >= (bytes) && (at) <= ((r).n - (bytes)) * 8u)
+#define VP_TOKEN(x, bits, used, m, e)                                                              \
+  memcpy(&(e), dt[m] + (x), 4);                                                                    \
+  (x) = ((e) >> 16) + (uint32_t)((bits) & ((1ull << ((e) & 63u)) - 1ull));                         \
+  (bits) >>= (e) & 63u;                                                                            \
+  (used) += (e);
+#define VP_TOKENS4(i, ta, tb)                                                                      \
+  {                                                                                                \
+    uint64_t xa = vt_bits_at(la->rd.br.buf, pa), xb = two ? vt_bits_at(lb->rd.br.buf, pb) : 0u;    \
+    uint32_t na = 0, nb = 0, e, f = 0;                                                             \
+    VP_TOKEN(a0, xa, na, ma[i], e) ta = _mm_cvtsi32_si128((int)e);                                 \
+    if (two) { VP_TOKEN(b0, xb, nb, mb[i], f) tb = _mm_cvtsi32_si128((int)f); }                    \
+    VP_TOKEN(a1, xa, na, ma[i + 1], e) ta = _mm_insert_epi32(ta, (int)e, 1);                       \
+    if (two) { VP_TOKEN(b1, xb, nb, mb[i + 1], f) tb = _mm_insert_epi32(tb, (int)f, 1); }          \
+    VP_TOKEN(a0, xa, na, ma[i + 2], e) ta = _mm_insert_epi32(ta, (int)e, 2);                       \
+    if (two) { VP_TOKEN(b0, xb, nb, mb[i + 2], f) tb = _mm_insert_epi32(tb, (int)f, 2); }          \
+    VP_TOKEN(a1, xa, na, ma[i + 3], e) ta = _mm_insert_epi32(ta, (int)e, 3);                       \
+    if (two) { VP_TOKEN(b1, xb, nb, mb[i + 3], f) tb = _mm_insert_epi32(tb, (int)f, 3); }          \
+    pa += na & 255u, pb += nb & 255u;                                                              \
+  }
+/* the row of one substream, its tokens still beside the rest of their entries */
+#define VP_ROW_END(la, va, ga, u, ba, wa)                                                          \
+  {                                                                                                \
+    const __m256i sym = _mm256_set1_epi32(255);                                                    \
+    vp_v2 v = {_mm256_and_si256(_mm256_srli_epi32(_mm256_inserti128_si256(_mm256_castsi128_si256(ga[0]), ga[1], 1), 8), sym), \
+               _mm256_and_si256(_mm256_srli_epi32(_mm256_inserti128_si256(_mm256_castsi128_si256(ga[2]), ga[3], 1), 8), sym)}; \
+    bad = _mm256_or_si256(bad, _mm256_or_si256(_mm256_cmpgt_epi32(v.a, most), _mm256_cmpgt_epi32(v.b, most))); \
+    const vp_v2 k = v;                                                                             \
+    const size_t from = va;                                                                        \
+    if (!vp_values_avx2(la->br.buf, &va, &v.a) || !vp_values_avx2(la->br.buf, &va, &v.b)) {        \
+      uint32_t k1[16];                                                                             \
+      va = from;                                                                                   \
+      vt_bits_to(&la->br, va);                                                                     \
+      vp_put2(k1, k);                                                                              \
+      for (uint32_t i = 0; i < 16u; i++)                                                           \
+        if (k1[i] > tokmax || !vll_hyb_read(&la->br, k1[i], (u) + i)) return false;                \
+      va = vt_bits_from(&la->br);                                                                  \
+      v = vp_get2(u);                                                                              \
+    } else {                                                                                       \
+      vp_put2(u, v);                                                                               \
+    }                                                                                              \
+    ba = vp_finish_avx2(wa, v, z, y);                                                              \
+  }
+/* near the end of its bytes: a token at a time */
+#define VP_ROW_SLOW(la, pa, va, a0, a1, u, m, ba, wa)                                              \
+  {                                                                                                \
+    la->rd.x[la->rd.k] = a0, la->rd.x[la->rd.k ^ 1u] = a1;                                         \
+    vt_bits_to(&la->rd.br, pa), vt_bits_to(&la->br, va);                                           \
+    for (uint32_t i = 0; i < 16u; i++)                                                             \
+      if (!vt_dense1(la, p, m[i], tokmax, (u) + i)) return false;                                  \
+    a0 = la->rd.x[la->rd.k], a1 = la->rd.x[la->rd.k ^ 1u];                                         \
+    pa = vt_bits_from(&la->rd.br), va = vt_bits_from(&la->br);                                     \
+    ba = vp_finish_avx2(wa, vp_get2(u), z, y);                                                     \
+  }
+  for (uint32_t r = 0; r < 256u; r++) {
+    const uint32_t z = r >> 4, y = r & 15u;
+    uint8_t ma[16], mb[16];
+    uint32_t *const ua = la->u + r * 16u, *const ub = lb->u + r * 16u;
+    const __m128i m0 = _mm_set1_epi8((char)VP_M_ROW0);
+    _mm_storeu_si128((__m128i *)ma, r ? vp_models_avx2(&w[0], ba, z, y) : m0);
+    if (two) _mm_storeu_si128((__m128i *)mb, r ? vp_models_avx2(&w[1], bb, z, y) : m0);
+    if (VP_FAR(la->rd.br, pa, 32u) && VP_FAR(la->br, va, 32u) &&
+        (!two || (VP_FAR(lb->rd.br, pb, 32u) && VP_FAR(lb->br, vb, 32u)))) {
+      __m128i ga[4], gb[4];
+      VP_TOKENS4(0, ga[0], gb[0])
+      VP_TOKENS4(4, ga[1], gb[1])
+      VP_TOKENS4(8, ga[2], gb[2])
+      VP_TOKENS4(12, ga[3], gb[3])
+      VP_ROW_END(la, va, ga, ua, ba, &w[0])
+      if (two) VP_ROW_END(lb, vb, gb, ub, bb, &w[1])
+    } else {
+      VP_ROW_SLOW(la, pa, va, a0, a1, ua, ma, ba, &w[0])
+      if (two) VP_ROW_SLOW(lb, pb, vb, b0, b1, ub, mb, bb, &w[1])
+    }
+  }
+#undef VP_ROW_SLOW
+#undef VP_ROW_END
+#undef VP_TOKENS4
+#undef VP_TOKEN
+#undef VP_FAR
+  la->rd.x[la->rd.k] = a0, la->rd.x[la->rd.k ^ 1u] = a1;
+  vt_bits_to(&la->rd.br, pa), vt_bits_to(&la->br, va);
+  if (two) {
+    lb->rd.x[lb->rd.k] = b0, lb->rd.x[lb->rd.k ^ 1u] = b1;
+    vt_bits_to(&lb->rd.br, pb), vt_bits_to(&lb->br, vb);
+  }
+  return _mm256_testz_si256(bad, bad) != 0;
+}
+__attribute__((noinline)) VF_TARGET_AVX2 static bool vp_dense1_avx2(vt_lane *restrict *l, const vt_coded *restrict p, uint32_t tokmax) {
+  return vp_dense_avx2(l, 1u, p, tokmax);
+}
+__attribute__((noinline)) VF_TARGET_AVX2 static bool vp_dense2_avx2(vt_lane *restrict *l, const vt_coded *restrict p, uint32_t tokmax) {
+  return vp_dense_avx2(l, 2u, p, tokmax);
+}
+#undef VP_PUT
+#undef VP_GET
+#endif
+/* the residuals of the DENSE blocks of modes 9 and 10 that n substreams (1 or 2) are at */
+static bool vp_dense(vt_lane *restrict *l, uint32_t n, const vt_coded *restrict p, uint32_t tokmax) {
+#if VF_HAVE_AVX2
+  if (vf_use_avx2()) return n == 2u ? vp_dense2_avx2(l, p, tokmax) : vp_dense1_avx2(l, p, tokmax);
+#endif
+  for (uint32_t j = 0; j < n; j++)
+    for (uint32_t r = 0; r < 256u; r++) {
+      uint32_t *const u = l[j]->u + r * 16u;
+      uint8_t m[16];
+      if (r)
+        vp_ctx_row(l[j]->ctx, r >> 4, r & 15u, m);
+      else
+        memset(m, VP_M_ROW0, sizeof m);
+      for (uint32_t i = 0; i < 16u; i++)
+        if (!vt_dense1(l[j], p, m[i], tokmax, u + i)) return false;
+      vp_ctx_put(l[j]->ctx, u, r >> 4, r & 15u);
+    }
+  return true;
+}
+
+/* The next block of a substream: its mode, and all of it but the residuals of a DENSE one.
+ * 0: l->c holds its codes, if wanted; 1: it is DENSE; -1: damaged */
+static int vt_block(const vt_hdr *restrict h, const vt_coded *restrict p, vt_lane *restrict l, bool wanted) {
+  const uint32_t w = h->w, tokmax = 11u + w;
+  const uint64_t lvl_max = (1ull << w) - 2u; /* a SPARSE level is u - 1, u < 2^W */
+  const int t = vf_rdec_get(&l->rd, &p->models[VT_M_MODE]);
+  /* modes 9 and 10: the token is block mode + 4 predictor, the predictor 0 where it says nothing */
+  const uint32_t pr = t < 0 ? 0u : (uint32_t)t >> 2, bm = (uint32_t)t & 3u;
+  if (t < 0 || pr >= (h->pred ? VP_NPRED : 1u) || (pr && (bm == VLL_BM_CONST || bm == VLL_BM_RAW))) return -1;
+  l->pr = pr;
+  switch (bm) {
+  case VLL_BM_CONST: {
+    uint32_t v;
+    if (!vf_br_get(&l->br, w, &v)) return -1;
+    for (uint32_t i = 0; i < VF_BLKV; i++) l->c[i] = v;
+    return 0;
+  }
+  case VLL_BM_RAW:
+    for (uint32_t i = 0; i < VF_BLKV; i++)
+      if (!vf_br_get(&l->br, w, &l->c[i])) return -1;
+    return 0;
+  case VLL_BM_SPARSE: {
+    memset(l->u, 0, sizeof l->u);
+    uint32_t pos = 0, prev_run = 1;
+    for (;;) {
+      const int rt = vf_rdec_get(&l->rd, &p->models[VT_M_RUN + (prev_run != 0u ? 1u : 0u)]);
+      if (rt < 0) return -1;
+      if ((uint32_t)rt == VT_TOK_EOB) break;
+      if ((uint32_t)rt > VT_TOKMAX_RUN) return -1;
+      uint32_t run;
+      if (!vll_hyb_read(&l->br, (uint32_t)rt, &run)) return -1;
+      if (pos >= VF_BLKV || run > VF_BLKV - 1u - pos) return -1;
+      pos += run;
+      prev_run = run;
+      uint32_t lv;
+      if (!vt_dense1(l, p, VT_M_LVLS + (run != 0u ? 1u : 0u), tokmax, &lv) || lv > lvl_max) return -1;
+      l->u[pos++] = lv + 1u;
+    }
+    if (wanted) vp_rebuild(l->c, l->u, w, pr);
+    return 0;
+  }
+  default: return 1;
+  }
+}
+/* the block the substream is at, into the chunk */
+static void vt_block_put(const vt_hdr *h, vt_lane *l, uint8_t *restrict dst) {
+  vt_block_bits(l->c, h);
+  vt_scatter(dst, h->es, l->bi++, l->c);
+}
+
 /* Decode substream s of a CODED chunk. only_block < 0: write its 16 blocks into the
  * chunk dst; else stop after absolute block only_block and write it to dst_block. */
 static volcomp_status vt_decode_sub(const vt_hdr *restrict h, const vt_coded *restrict p, uint32_t s,
                                     uint8_t *restrict dst, int32_t only_block, uint8_t *restrict dst_block) {
-  const uint8_t *rb = p->subs + p->off[s];
-  vf_rdec rd;
-  if (!vf_rdec_init(&rd, rb, p->tok_n[s])) return VOLCOMP_ERR_CORRUPT;
-  vf_bitr br;
-  vf_br_init(&br, rb + p->tok_n[s], p->byp_n[s]);
-  const uint32_t w = h->w, tokmax = 11u + w;
-  const uint64_t lvl_max = (1ull << w) - 2u; /* a SPARSE level is u - 1, u < 2^W */
-  uint32_t c[VF_BLKV], u[VF_BLKV];
-  uint16_t ctx[VP_CTX]; /* modes 9 and 10 */
-#define VT_DENSE(m)                                                                                \
-  do {                                                                                             \
-    int lt_ = vf_rdec_get(&rd, &p->models[(m)]);                                                   \
-    uint32_t uu_;                                                                                  \
-    if (lt_ < 0 || (uint32_t)lt_ > tokmax || !vll_hyb_read(&br, (uint32_t)lt_, &uu_))              \
-      return VOLCOMP_ERR_CORRUPT;                                                                  \
-    u[i] = uu_;                                                                                    \
-  } while (0)
-  for (uint32_t bi = s * VF_BLOCKS_PER_SUB; bi < (s + 1u) * VF_BLOCKS_PER_SUB; bi++) {
-    int t = vf_rdec_get(&rd, &p->models[VT_M_MODE]);
-    /* modes 9 and 10: the token is block mode + 4 predictor, the predictor 0 where it says nothing */
-    const uint32_t pr = t < 0 ? 0u : (uint32_t)t >> 2, bm = (uint32_t)t & 3u;
-    if (t < 0 || pr >= (h->pred ? VP_NPRED : 1u) || (pr && (bm == VLL_BM_CONST || bm == VLL_BM_RAW)))
-      return VOLCOMP_ERR_CORRUPT;
-    const bool wanted = only_block < 0 || (uint32_t)only_block == bi;
-    switch (bm) {
-    case VLL_BM_CONST: {
-      uint32_t v;
-      if (!vf_br_get(&br, w, &v)) return VOLCOMP_ERR_CORRUPT;
-      for (uint32_t i = 0; i < VF_BLKV; i++) c[i] = v;
-      break;
-    }
-    case VLL_BM_RAW:
-      for (uint32_t i = 0; i < VF_BLKV; i++)
-        if (!vf_br_get(&br, w, &c[i])) return VOLCOMP_ERR_CORRUPT;
-      break;
-    case VLL_BM_SPARSE: {
-      memset(u, 0, sizeof u);
-      uint32_t pos = 0, prev_run = 1;
-      for (;;) {
-        int rt = vf_rdec_get(&rd, &p->models[VT_M_RUN + (prev_run != 0u ? 1u : 0u)]);
-        if (rt < 0) return VOLCOMP_ERR_CORRUPT;
-        if ((uint32_t)rt == VT_TOK_EOB) break;
-        if ((uint32_t)rt > VT_TOKMAX_RUN) return VOLCOMP_ERR_CORRUPT;
-        uint32_t run;
-        if (!vll_hyb_read(&br, (uint32_t)rt, &run)) return VOLCOMP_ERR_CORRUPT;
-        if (pos >= VF_BLKV || run > VF_BLKV - 1u - pos) return VOLCOMP_ERR_CORRUPT;
-        pos += run;
-        prev_run = run;
-        int lt = vf_rdec_get(&rd, &p->models[VT_M_LVLS + (run != 0u ? 1u : 0u)]);
-        if (lt < 0 || (uint32_t)lt > tokmax) return VOLCOMP_ERR_CORRUPT;
-        uint32_t lv;
-        if (!vll_hyb_read(&br, (uint32_t)lt, &lv) || lv > lvl_max) return VOLCOMP_ERR_CORRUPT;
-        u[pos++] = lv + 1u;
-      }
-      if (wanted) vp_rebuild(c, u, w, pr);
-      break;
-    }
-    default: { /* VLL_BM_DENSE */
-      uint32_t i = 0;
+  const uint32_t tokmax = 11u + h->w;
+  vt_lane l;
+  if (!vt_lane_init(&l, p, s)) return VOLCOMP_ERR_CORRUPT;
+  while (l.bi < l.end) {
+    const bool wanted = only_block < 0 || (uint32_t)only_block == l.bi;
+    const int k = vt_block(h, p, &l, wanted);
+    if (k < 0) return VOLCOMP_ERR_CORRUPT;
+    if (k > 0) {
       if (h->pred) {
-        for (uint32_t r = 0; r < 256u; r++) {
-          uint8_t m[16];
-          if (r)
-            vp_ctx_row(ctx, r >> 4, r & 15u, m);
-          else
-            memset(m, VP_M_ROW0, sizeof m);
-          for (uint32_t x = 0; x < 16u; x++, i++) VT_DENSE(m[x]);
-          vp_ctx_put(ctx, u + r * 16u, r >> 4, r & 15u);
-        }
+        vt_lane *one = &l;
+        if (!vp_dense(&one, 1u, p, tokmax)) return VOLCOMP_ERR_CORRUPT;
       } else {
-        for (; i < 16u; i++) VT_DENSE(VT_M_ROW0);
-        for (; i < VF_BLKV; i++) VT_DENSE(vt_dctx(u, i));
+        for (uint32_t i = 0; i < VF_BLKV; i++)
+          if (!vt_dense1(&l, p, i < 16u ? VT_M_ROW0 : vt_dctx(l.u, i), tokmax, l.u + i)) return VOLCOMP_ERR_CORRUPT;
       }
-      if (wanted) vp_rebuild(c, u, w, pr);
-      break;
+      if (wanted) vp_rebuild(l.c, l.u, h->w, l.pr);
     }
-    }
-    if (only_block >= 0) {
-      if (!wanted) continue;
-      vt_block_bits(c, h);
-      for (uint32_t i = 0; i < VF_BLKV; i += VOLCOMP_BLOCK_DIM) vt_store_row(dst_block + i * h->es, h->es, c + i);
+    if (only_block < 0) {
+      vt_block_put(h, &l, dst);
+    } else if (wanted) {
+      vt_block_bits(l.c, h);
+      for (uint32_t i = 0; i < VF_BLKV; i += VOLCOMP_BLOCK_DIM) vt_store_row(dst_block + i * h->es, h->es, l.c + i);
       return VOLCOMP_OK;
+    } else {
+      l.bi++;
     }
-    vt_block_bits(c, h);
-    vt_scatter(dst, h->es, bi, c);
   }
-#undef VT_DENSE
-  if (only_block >= 0) return VOLCOMP_ERR_ARG;
-  if (!vf_rdec_finished(&rd) || !vf_br_finished(&br)) return VOLCOMP_ERR_CORRUPT;
-  return VOLCOMP_OK;
+  return vt_lane_finished(&l) ? VOLCOMP_OK : VOLCOMP_ERR_CORRUPT;
+}
+/* All substreams of a CODED chunk of modes 9 and 10, their DENSE blocks two at a time (vp_dense), one of
+ * each lane l. */
+static volcomp_status vp_decode_subs(const vt_hdr *restrict h, const vt_coded *restrict p, vt_lane l[2],
+                                     uint8_t *restrict dst) {
+  const uint32_t tokmax = 11u + h->w;
+  uint32_t next = 0, n = 0; /* the substream to come, and the lanes in use: the first n */
+  for (;;) {
+    for (uint32_t i = 0; i < 2u; i++) { /* each lane up to its next DENSE block */
+      bool dense = i < n && l[i].pr < VP_NPRED;
+      while (!dense) {
+        if (i >= n || l[i].bi == l[i].end) {
+          if (i < n && !vt_lane_finished(&l[i])) return VOLCOMP_ERR_CORRUPT;
+          if (next == VF_NSUB) break;
+          if (!vt_lane_init(&l[i], p, next++)) return VOLCOMP_ERR_CORRUPT;
+          if (i >= n) n = i + 1u;
+        }
+        const int k = vt_block(h, p, &l[i], true);
+        if (k < 0) return VOLCOMP_ERR_CORRUPT;
+        dense = k > 0;
+        if (!dense) vt_block_put(h, &l[i], dst);
+      }
+      if (!dense && i < n) { /* nothing left for this lane: the other one goes on alone, as the first */
+        if (i == 0 && n == 2u) l[0] = l[1], i--;
+        n--;
+      }
+    }
+    if (n == 0) return VOLCOMP_OK;
+    vt_lane *at[2] = {&l[0], &l[1]};
+    if (!vp_dense(at, n, p, tokmax)) return VOLCOMP_ERR_CORRUPT;
+    for (uint32_t i = 0; i < n; i++) {
+      vp_rebuild(l[i].c, l[i].u, h->w, l[i].pr);
+      vt_block_put(h, &l[i], dst);
+      l[i].pr = VP_NPRED; /* done with */
+    }
+  }
 }
 
 /* the value of a CONST chunk as element bits */
@@ -4371,12 +4796,14 @@ static volcomp_status vt_decode(const vt_hdr *h, int32_t only_block, uint8_t *re
                    VOLCOMP_BLOCK_DIM, es);
     return VOLCOMP_OK;
   }
-  vt_coded *p = (vt_coded *)VOLCOMP_MALLOC(sizeof(vt_coded));
+  const bool pairs = h->pred && only_block < 0;
+  vt_coded *p = (vt_coded *)VOLCOMP_MALLOC(sizeof(vt_coded) + (pairs ? 2u * sizeof(vt_lane) : 0u));
   if (!p) return VOLCOMP_ERR_NOMEM;
   volcomp_status st = vt_parse_coded(h, p);
   if (st == VOLCOMP_OK && only_block >= 0)
     st = vt_decode_sub(h, p, (uint32_t)only_block / VF_BLOCKS_PER_SUB, NULL, only_block, dst);
-  for (uint32_t s = 0; s < VF_NSUB && st == VOLCOMP_OK && only_block < 0; s++)
+  if (st == VOLCOMP_OK && pairs) st = vp_decode_subs(h, p, (vt_lane *)(void *)(p + 1), dst);
+  for (uint32_t s = 0; s < VF_NSUB && st == VOLCOMP_OK && only_block < 0 && !pairs; s++)
     st = vt_decode_sub(h, p, s, dst, -1, NULL);
   VOLCOMP_FREE(p);
   return st;
@@ -4848,26 +5275,21 @@ static inline uint32_t vlb_eq8(uint64_t x, uint32_t b) {
   x = ~(((x & lo7) + lo7) | x | lo7) >> 7;
   return (uint32_t)(x * 0x0102040810204080ull >> 56);
 }
-/* the first nz planes of the grid g of places, coded or decoded; nb bits hold a place */
-__attribute__((always_inline)) static inline void vlb_code(uint8_t *restrict g, uint32_t nz, uint32_t nb, bool enc,
-                                                           vmk_rc_enc *ep, vmk_rc_dec *dp, vlb_model *restrict m) {
+/* the grid g of places, coded; nb bits hold a place */
+__attribute__((noinline)) static void vlb_encode_grid(const uint8_t *restrict g, uint32_t nb, vmk_rc_enc *ep, vlb_model *restrict m) {
   const uint32_t D = VOLCOMP_CHUNK_DIM;
   uint8_t zero[VOLCOMP_CHUNK_DIM] = {0}, ap[VOLCOMP_CHUNK_DIM + 2], bp[VOLCOMP_CHUNK_DIM + 2];
   uint16_t pre[VOLCOMP_CHUNK_DIM];
-  vmk_rc_enc e; /* copies, so that the coder's state stays in registers */
-  vmk_rc_dec d;
-  if (enc) e = *ep;
-  else d = *dp;
+  vmk_rc_enc e = *ep; /* a copy, so that the coder's state stays in registers */
   vlb_model_init(m);
   ap[0] = bp[0] = ap[D + 1] = bp[D + 1] = 0;
-  bool stop = false;
-  for (uint32_t row = 0; row < nz * D && !stop; row++) {
+  for (uint32_t row = 0; row < D * D && !e.full; row++) {
     const uint32_t z = row / D, y = row % D;
     const int32_t iz = (int32_t)z, iy = (int32_t)y;
     const uint8_t *A = vmk_row(g, zero, iz, iy - 1, D), *B = z ? vmk_row(g, zero, iz - 1, iy, D) : A;
     const uint8_t *C = vmk_row(g, zero, iz - 1, iy - 1, D), *E = vmk_row(g, zero, iz, iy - 2, D);
     const uint8_t *F = vmk_row(g, zero, iz - 2, iy, D), *H = vmk_row(g, zero, iz - 1, iy + 1, D);
-    uint8_t *w = g + (size_t)row * D;
+    const uint8_t *w = g + (size_t)row * D;
     memcpy(ap + 1, A, D);
     memcpy(bp + 1, B, D);
     for (uint32_t x = 0; x < D; x++) { /* which neighbours in the rows before are r, in mode 4's order */
@@ -4879,8 +5301,8 @@ __attribute__((always_inline)) static inline void vlb_code(uint8_t *restrict g, 
     uint32_t v1 = 0, v2 = 0; /* the places one and two back */
     for (uint32_t x = 0; x < D; x++) {
       const uint32_t r = B[x], c = pre[x] | (uint32_t)(v1 == r) | (uint32_t)(v2 == r) << 6;
-      uint32_t v = enc ? w[x] : r;
-      if (vlb_bit(enc, &e, &d, &m->same[c], v != r)) {
+      const uint32_t v = w[x];
+      if (vlb_bit(true, &e, NULL, &m->same[c], v != r)) {
         /* the neighbours asked next, nearest first: 0 1 9 10 11 3 4 5 6 7 8, a byte each */
         const uint64_t near = v1 | (uint32_t)A[x] << 8 | (uint32_t)ap[x + 2] << 16 | (uint32_t)bp[x + 2] << 24 |
                               (uint64_t)((uint32_t)H[x] | (uint32_t)ap[x] << 8 | (uint32_t)bp[x] << 16 | (uint32_t)C[x] << 24) << 32;
@@ -4891,39 +5313,124 @@ __attribute__((always_inline)) static inline void vlb_code(uint8_t *restrict g, 
           uint32_t i = (uint32_t)__builtin_ctz(left);
           const uint32_t s = i < 8 ? (uint32_t)(near >> 8 * i) & 255u : far >> 8 * (i - 8u) & 255u;
           const uint32_t is = vlb_eq8(near, s) | vlb_eq8(far, s) << 8;
-          found = !vlb_bit(enc, &e, &d, &m->next[vlb_hash(((is & 63u) << 16 | r << 8 | s) + 1u)], v != s);
+          found = !vlb_bit(true, &e, NULL, &m->next[vlb_hash(((is & 63u) << 16 | r << 8 | s) + 1u)], v != s);
           left &= ~is;
-          if (found) {
-            v = s;
-          } else if (left) {
+          if (!found && left) {
             i = (uint32_t)__builtin_ctz(left);
             const uint32_t t = i < 8 ? (uint32_t)(near >> 8 * i) & 255u : far >> 8 * (i - 8u) & 255u;
-            found = !vlb_bit(enc, &e, &d, &m->next[vlb_hash((s << 16 | r << 8 | t) + (1u << 24))], v != t);
-            if (found) v = t;
+            found = !vlb_bit(true, &e, NULL, &m->next[vlb_hash((s << 16 | r << 8 | t) + (1u << 24))], v != t);
           }
         }
         if (!found) {
           uint32_t node = 1;
           for (uint32_t j = nb; j-- > 0;)
-            node = node << 1 | vlb_bit(enc, &e, &d, &m->bits[vlb_hash(node << 8 | r)], v >> j & 1u);
-          v = node & ((1u << nb) - 1u);
+            node = node << 1 | vlb_bit(true, &e, NULL, &m->bits[vlb_hash(node << 8 | r)], v >> j & 1u);
         }
       }
-      if (!enc) w[x] = (uint8_t)v;
       v2 = v1;
       v1 = v;
     }
-    stop = enc ? e.full : d.over;
   }
-  if (enc) *ep = e;
-  else *dp = d;
+  *ep = e;
 }
-__attribute__((noinline)) static void vlb_encode_grid(uint8_t *restrict g, uint32_t nb, vmk_rc_enc *e, vlb_model *restrict m) {
-  vlb_code(g, VOLCOMP_CHUNK_DIM, nb, true, e, NULL, m);
-}
-__attribute__((noinline)) static void vlb_decode_grid(uint8_t *restrict g, uint32_t nz, uint32_t nb, vmk_rc_dec *d,
-                                                      vlb_model *restrict m) {
-  vlb_code(g, nz, nb, false, NULL, d, m);
+/* The first nz planes of the grid, decoded: the same questions in the same order, laid out for speed.
+ * The grid holds the labels themselves (lab: n of them, all different, so what is equal as places is
+ * equal here), and a place is looked up where a context asks for it. A row's contexts are made
+ * beforehand as if every voxel were the one a plane back; where one is not, the two after it are put
+ * right. Where eight in a row have all twelve neighbours alike they go together, coder and context in
+ * registers: all are as foretold if the code lies below the last one's bound. False: a place past
+ * the list. */
+#define VLB_ALL 0xffbu /* the context of a voxel whose neighbours are all r */
+__attribute__((noinline)) static bool vlb_decode_grid(uint8_t *restrict g, uint32_t nz, const uint8_t *restrict lab,
+                                                      uint32_t n, uint32_t nb, vmk_rc_dec *dp, vlb_model *restrict m) {
+  enum { D = VOLCOMP_CHUNK_DIM };
+  uint8_t zero[D], ap[D + 2], bp[D + 3], lo[D], hi[D], odd[D + 8], place[256] = {0};
+  uint16_t ctx[D + 2];
+  vmk_rc_dec d = *dp; /* a copy, so that the coder's state stays in registers */
+  bool ok = true;
+  vlb_model_init(m);
+  for (uint32_t i = 0; i < n; i++) place[lab[i]] = (uint8_t)i;
+  memset(zero, lab[0], D);
+  memset(odd + D, 1, 8);
+  ap[0] = bp[0] = bp[1] = ap[D + 1] = bp[D + 2] = lab[0];
+  for (uint32_t row = 0; row < nz * D && !d.over; row++) {
+    const uint32_t z = row / D, y = row % D;
+    const int32_t iz = (int32_t)z, iy = (int32_t)y;
+    const uint8_t *A = vmk_row(g, zero, iz, iy - 1, D), *B = z ? vmk_row(g, zero, iz - 1, iy, D) : A;
+    const uint8_t *C = vmk_row(g, zero, iz - 1, iy - 1, D), *E = vmk_row(g, zero, iz, iy - 2, D);
+    const uint8_t *F = vmk_row(g, zero, iz - 2, iy, D), *H = vmk_row(g, zero, iz - 1, iy + 1, D);
+    uint8_t *w = g + (size_t)row * D;
+    memcpy(ap + 1, A, D);
+    memcpy(bp + 2, B, D);
+    memcpy(w, B, D);
+#define VLB_IS(a, b) ((uint8_t)-((a) == B[x]) & (b))
+    for (uint32_t x = 0; x < D; x++) /* bits 0 and 6 are the voxels one and two back, here still those of row B */
+      lo[x] = (uint8_t)(VLB_IS(bp[x + 1], 17u) | VLB_IS(bp[x], 64u) | VLB_IS(A[x], 2u) | VLB_IS(ap[x], 8u) | VLB_IS(C[x], 32u) | VLB_IS(E[x], 128u));
+    for (uint32_t x = 0; x < D; x++)
+      hi[x] = (uint8_t)(VLB_IS(F[x], 1u) | VLB_IS(ap[x + 2], 2u) | VLB_IS(bp[x + 3], 4u) | VLB_IS(H[x], 8u));
+#undef VLB_IS
+    for (uint32_t x = 0; x < D; x++) ctx[x] = (uint16_t)(lo[x] | hi[x] << 8);
+    for (uint32_t x = 0; x < D; x++) odd[x] = (uint8_t)((lo[x] ^ (VLB_ALL & 255u)) | (hi[x] ^ (VLB_ALL >> 8)));
+    for (uint32_t x = 0, from = 0; x < D; x++) { /* from: before it the contexts were put right and odd is not */
+      uint64_t o;
+      memcpy(&o, odd + x, 8);
+      if (o == 0 && x >= from && m->same[VLB_ALL].age == VLB_AGE_MAX) {
+        const uint32_t sh = VLB_SHIFT[VLB_AGE_MAX];
+        uint32_t range = d.range, pr = m->same[VLB_ALL].p, x0 = x;
+        do {
+          uint32_t r8 = range, p8 = pr;
+          for (uint32_t i = 0; i < 8; i++) {
+            r8 = (r8 >> VMK_PROB_BITS) * (p8 >> 4 | 1u);
+            p8 += (65535u - p8) >> sh;
+          }
+          if (d.code >= r8 || r8 < VMK_TOP) break; /* one of them is another, or the coder wants a byte */
+          range = r8, pr = p8;
+          x += 8;
+          memcpy(&o, odd + x, 8);
+        } while (o == 0);
+        d.range = range, m->same[VLB_ALL].p = (uint16_t)pr;
+        if (x > x0) {
+          x--;
+          continue;
+        }
+      }
+      const uint32_t c = ctx[x];
+      if (!vlb_bit(false, NULL, &d, &m->same[c], 0)) continue;
+      /* another than r. The neighbours asked next are vlb_encode_grid's */
+      const uint32_t r = B[x], rp = place[r], v1 = x ? w[x - 1] : lab[0], v2 = x > 1 ? w[x - 2] : lab[0];
+      const uint64_t near = v1 | (uint32_t)A[x] << 8 | (uint32_t)ap[x + 2] << 16 | (uint32_t)bp[x + 3] << 24 |
+                            (uint64_t)((uint32_t)H[x] | (uint32_t)ap[x] << 8 | (uint32_t)bp[x + 1] << 16 | (uint32_t)C[x] << 24) << 32;
+      const uint32_t far = v2 | (uint32_t)E[x] << 8 | (uint32_t)F[x] << 16;
+      uint32_t left = ~((c & 3u) | (c >> 9 & 7u) << 2 | (c >> 3 & 63u) << 5) & 0x7ffu, v = 0; /* those that are not r */
+      bool found = false;
+      if (left) {
+        uint32_t i = (uint32_t)__builtin_ctz(left);
+        const uint32_t s = i < 8 ? (uint32_t)(near >> 8 * i) & 255u : far >> 8 * (i - 8u) & 255u, sp = place[s];
+        const uint32_t is = vlb_eq8(near, s) | vlb_eq8(far, s) << 8;
+        found = !vlb_bit(false, NULL, &d, &m->next[vlb_hash(((is & 63u) << 16 | rp << 8 | sp) + 1u)], 0);
+        left &= ~is;
+        v = s;
+        if (!found && left) {
+          i = (uint32_t)__builtin_ctz(left);
+          v = i < 8 ? (uint32_t)(near >> 8 * i) & 255u : far >> 8 * (i - 8u) & 255u;
+          found = !vlb_bit(false, NULL, &d, &m->next[vlb_hash((sp << 16 | rp << 8 | place[v]) + (1u << 24))], 0);
+        }
+      }
+      if (!found) {
+        uint32_t node = 1;
+        for (uint32_t j = nb; j-- > 0;) node = node << 1 | vlb_bit(false, NULL, &d, &m->bits[vlb_hash(node << 8 | rp)], 0);
+        node &= (1u << nb) - 1u;
+        ok = ok && node < n;
+        v = lab[node];
+      }
+      w[x] = (uint8_t)v;
+      ctx[x + 1] = (uint16_t)((ctx[x + 1] & ~1u) | (uint32_t)(v == bp[x + 3]));
+      if (x + 2 < D) ctx[x + 2] = (uint16_t)((ctx[x + 2] & ~64u) | (uint32_t)(v == B[x + 2]) << 6);
+      from = x + 3;
+    }
+  }
+  *dp = d;
+  return ok;
 }
 static inline uint32_t vlb_bits(uint32_t n) { return n > 1u ? vf_highbit(n - 1u) + 1u : 0u; }
 
@@ -4941,16 +5448,9 @@ static volcomp_status vlb_decode(const uint8_t *in, size_t enc_n, uint32_t nz, u
   if (!vmk_rc_dec_init(&d, in + VLB_HDR_BYTES + n, enc_n - VLB_HDR_BYTES - n)) return VOLCOMP_ERR_CORRUPT;
   vlb_model *m = (vlb_model *)VOLCOMP_MALLOC(sizeof(vlb_model));
   if (!m) return VOLCOMP_ERR_NOMEM;
-  vlb_decode_grid(dst, nz, vlb_bits(n), &d, m);
+  const bool ok = vlb_decode_grid(dst, nz, lab, n, vlb_bits(n), &d, m);
   VOLCOMP_FREE(m);
-  if (d.over || (nz == VOLCOMP_CHUNK_DIM && d.pos != d.n)) return VOLCOMP_ERR_CORRUPT;
-  uint8_t top = 0;
-  const size_t N = (size_t)nz * VOLCOMP_CHUNK_DIM * VOLCOMP_CHUNK_DIM;
-  for (size_t i = 0; i < N; i++) {
-    top = dst[i] > top ? dst[i] : top;
-    dst[i] = lab[dst[i]];
-  }
-  return top < n ? VOLCOMP_OK : VOLCOMP_ERR_CORRUPT; /* a place past the list */
+  return ok && !d.over && (nz < VOLCOMP_CHUNK_DIM || d.pos == d.n) ? VOLCOMP_OK : VOLCOMP_ERR_CORRUPT;
 }
 
 static inline volcomp_status volcomp_labels_encode(const uint8_t *restrict src_zyx, void *restrict dst_v,

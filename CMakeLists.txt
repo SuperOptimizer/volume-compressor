@@ -91,15 +91,15 @@ foreach(src ${VOLCOMP_TESTS})
   set_tests_properties(${name} PROPERTIES TIMEOUT 1200)
 endforeach()
 
-# C-kernel variants of the golden, codec and surface-chunk tests (VOLCOMP_NO_AVX2), so a
-# normal x86-64 build also exercises the portable path.
-foreach(name test_golden test_codec test_surfchunk)
+# C-kernel variants of the golden, codec, surface-chunk, typed and predictor tests
+# (VOLCOMP_NO_AVX2), so a normal x86-64 build also exercises the portable path.
+foreach(name test_golden test_codec test_surfchunk test_typed test_pred)
   add_executable(${name}_c tests/${name}.c tools/bench/metrics.c)
   target_include_directories(${name}_c PRIVATE tools/bench tools/cli)
   target_link_libraries(${name}_c PRIVATE volcomp volcomp_surface_deps)
   target_compile_definitions(${name}_c PRIVATE VOLCOMP_NO_AVX2)
   add_test(NAME ${name}_c COMMAND ${name}_c WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(${name}_c PROPERTIES TIMEOUT 300)
+  set_tests_properties(${name}_c PROPERTIES TIMEOUT 1200)
 endforeach()
 
 # ---- fuzz ----

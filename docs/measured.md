@@ -851,3 +851,33 @@ model over the same context set, and 2.4x below packbits + zstd-19. Mode 5 is
   coarsest published level — the same pass reproduces the recto's 11 424 267
   exactly): **32.7 GB** at mask-lossless against 7.8 GB at the 2x mode. The recto
   itself would be ~80 GB against its measured 19 GB.
+
+## 2026-12-31: decoding the predictor and label modes (9 and 11; no format change)
+
+Real chunks of a dense winding volume: windings (`int32`, mode 9, 1/256 turn) and kinds (`uint8`, mode 11, 85
+values). One core of a laptop that had other work to do, old and new built alike and run in turns, 24 chunks, least
+of the passes; all 399 chunks of the volume give the same bytes as before.
+
+| ms a chunk of 128³ | before | after | after, MB/s |
+|---|--:|--:|--:|
+| windings, clang -O3 | 12.0 - 13.6 | 4.8 | 1 750 |
+| kinds, clang -O3 | 9.2 - 10.4 | 7.1 - 7.5 | 290 |
+| windings, microc's mcc -O2 | 12.5 - 14 | 5.1 - 5.4 | 1 600 |
+| kinds, mcc -O2 | 13.8 - 14.3 | 7.9 | 265 |
+| windings, clang, C kernels | 12.2 | 12.0 | 700 |
+
+- **Tokens** (`vp_dense_avx2`): the context models of a row come from the residuals of the row before it. Written as
+  bytes and read back as vectors they stalled on every row (a load that takes in several younger stores waits for
+  them); the rows now stay in registers. Two substreams are decoded in turn, token by token, so that one's table
+  look-up covers the other's wait. A table entry is one 32-bit word. Rows without extra bits (45 % of them) skip
+  that part; the others take theirs eight at a time with variable shifts.
+- **Rebuild** (`vp_rebuild_near`): the rows of a 16³ block go in waves of equal y + 2z, so that none waits for the
+  one just written; a written-out sum for each of the seven predictors, 32-bit arithmetic. Blocks with a residual of
+  2²² or more take the 64-bit way as before. 5 - 14 cycles a voxel before, 2 - 3 after.
+- **Labels** (`vlb_decode_grid`): where the neighbours of eight cells all agree, one comparison finds the context of
+  all eight. The rest is one adaptive range coder a chunk, where each question waits for the answer to the last:
+  that chain is the format's, and most of what is left.
+- *Two substreams row by row* instead of token by token: nothing gained. REJECTED.
+- *Extra bits by a table* of their lengths: no faster than shifts. REJECTED.
+- *Two substreams at a time in plain C*: 31 to 25 cycles a voxel, for 90 more lines. Left out; the C kernels decode
+  mode 9 as fast as before.

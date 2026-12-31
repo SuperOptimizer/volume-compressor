@@ -192,7 +192,7 @@ is q/8 and the AC step is q·(1+r)^0.65 with r = x+y+z. Error grows with q; ther
 | 6 | surface | a DCT base with a flat step law plus a refinement that keeps a threshold exact | 0.71-0.78x the size of q 8 at q 64 |
 | 7-8 | typed (since format revision 5, volcomp 1.4.0) | `uint16` / `int16` / `uint32` / `int32` / `float32` chunks with the lossless coder widened to the element: mode 7 exact, mode 8 within q/2 of every element (`volcomp_encode_typed`, [docs/api.md](docs/api.md)) | 11.3x exact, 18.7x at an error of 4 on a smooth `W · 256` winding field |
 | 9-10 | typed, a predictor a block (format revision 6, volcomp 1.5.0) | modes 7 and 8 with one of eight linear predictors chosen for every 16³ block, for smooth fields with a slope (`volcomp_encode_typed_pred`) | 0.73x the size of mode 7 on dense winding volumes (`int32`, 1/256 turn): 1.79 bits an element |
-| 11 | labels (format revision 6, volcomp 1.5.0) | `uint8` volumes of few values in regions, exactly: segmentations, kinds, bit flags; context-coded from the 12 causal neighbours' labels (`volcomp_labels_encode`) | 0.37 bits/voxel on the kinds of a dense winding volume (85 values), 0.37x the size of `q = 0`; decodes some 100 MB/s a core |
+| 11 | labels (format revision 6, volcomp 1.5.0) | `uint8` volumes of few values in regions, exactly: segmentations, kinds, bit flags; context-coded from the 12 causal neighbours' labels (`volcomp_labels_encode`) | 0.37 bits/voxel on the kinds of a dense winding volume (85 values), 0.37x the size of `q = 0`; decodes 100 to 300 MB/s a core |
 
 An older reader rejects a mode it does not know instead of misreading it; modes 9 to 11 are written only by
 the two calls named above, never by `volcomp_encode` or `volcomp_encode_typed`. Every `uint8` mode decodes

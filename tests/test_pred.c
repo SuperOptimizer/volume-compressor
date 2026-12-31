@@ -53,18 +53,36 @@ static uint32_t ref_model(const uint32_t *u, int z, int y, int x) {
   if (cls < 11) cls += t < 0 ? 30 : (t > 0 ? 41 : 0);
   return (uint32_t)(5 + cls);
 }
+#if VF_HAVE_AVX2
+/* the models of a block's rows from the AVX2 decoder's registers: how many are not the spec's */
+__attribute__((noinline)) VF_TARGET_AVX2 static size_t bad_models_avx2(const uint32_t *u) {
+  static vp_rows w;
+  vp_row b = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+  size_t bad = 0;
+  for (uint32_t row = 0; row < 256; row++) {
+    uint8_t m[16];
+    _mm_storeu_si128((__m128i *)m, vp_models_avx2(&w, b, row >> 4, row & 15));
+    for (int x = 0; x < 16; x++) bad += row && m[x] != ref_model(u, (int)(row >> 4), (int)(row & 15), x);
+    b = vp_finish_avx2(&w, vp_get2(u + row * 16), row >> 4, row & 15);
+  }
+  return bad;
+}
+#endif
 static void check_reference(void) {
   static uint32_t c[4096], u[4096], back[4096], v[VP_PADDED];
   static uint16_t q[VP_CTX];
   uint32_t r = 9;
-  for (int f = 0; f < 6; f++)
+  /* fields 6 and 7 pass the bounds of the AVX2 rebuild (VP_NEAR), one all over, one towards the last corner */
+  for (int f = 0; f < 8; f++)
     for (uint32_t w = 16; w <= 32; w += 16)
       for (uint32_t p = 0; p < 8; p++) {
         const uint32_t mask = w == 32 ? ~0u : 0xffffu;
         for (uint32_t i = 0; i < 4096; i++) {
           const uint32_t z = i >> 8, y = i >> 4 & 15, x = i & 15, n = vt_rng(&r);
           c[i] = (f == 0 ? n : f == 1 ? 70000 + 31 * z + 77 * y - 50 * x + (n & 3) : f == 2 ? n % 5 * 1000003u
-                 : f == 3 ? (n & 1 ? mask : 0) : f == 4 ? z * y * x + (n % 64 == 0 ? n : 0) : 5 * z + 3 * y + 2 * x) & mask;
+                 : f == 3 ? (n & 1 ? mask : 0) : f == 4 ? z * y * x + (n % 64 == 0 ? n : 0) : f == 5 ? 5 * z + 3 * y + 2 * x
+                 : f == 6 ? (mask / 2 + 1) + (n & 0x7fffffu) - 0x400000u
+                 : (mask / 2 + 1) + (w == 32 ? 93300u : 730u) * (z + y + x) + n % 100) & mask;
         }
         if (p) {
           vp_pad(c, v);
@@ -88,6 +106,9 @@ static void check_reference(void) {
           for (int x = 0; x < 16; x++) bad += m[x] != ref_model(u, (int)(row >> 4), (int)(row & 15), x);
           vp_ctx_put(q, u + row * 16, row >> 4, row & 15);
         }
+#if VF_HAVE_AVX2
+        if (vf_use_avx2()) bad += bad_models_avx2(u);
+#endif
         CHECK_EQ(bad, 0);
       }
   /* a plane leaves nothing under predictors 1..6 but its first element and the lines from it; 7 misses by a

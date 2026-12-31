@@ -177,9 +177,10 @@ label is 9 bytes. One that would take more than 2 bits a voxel is written as
 | kinds of a dense winding volume, 85 values, 174 chunks | 46 632 689 | 17 085 248 | |
 | the 256³ PHercParis4 recto mask, 0/255, 8 chunks | 165 081 | 49 063 | 53 459 |
 
-Label chunks like the first decode at some 100 MB/s a core, a fifth to a seventh of the speed of
-`q = 0` (the mask at 300, against 370 in mode 5), and `volcomp_decode_block` decodes the chunk down to the
-block's last plane: for random access to single blocks, `q = 0` is the better form.
+Label chunks like the first decoded at some 100 MB/s a core, a fifth to a seventh of the speed of
+`q = 0` (the mask at 300, against 370 in mode 5), when the mode was made; the decoder has since become
+1.3 to 1.8 times as fast ([measured.md](measured.md), 2026-12-31). `volcomp_decode_block` decodes the
+chunk down to the block's last plane: for random access to single blocks, `q = 0` is the better form.
 `volcomp_encode` never writes mode 11, so programs that call it keep serving readers older
 than 1.5.0, which refuse label chunks. Format: [`spec/format.md`](../spec/format.md) §16.
 
@@ -294,8 +295,9 @@ pay, it writes the stream `volcomp_encode_typed` writes.
 | `W` as `int32` with 20 fractional bits | 4 152 735 | 1 191 489 |
 | CT values × 257, `uint16` | 3 073 950 | 3 073 950 (mode 7) |
 
-It decodes at 0.5 to 0.6 of mode 7's speed (440 to 600 MB/s a core against 740 to 1000
-on the winding volume, counting `int32` bytes) and encodes at about half. A single block
+When it was made it decoded at 0.5 to 0.6 of mode 7's speed (440 to 600 MB/s a core against 740 to
+1000 on the winding volume, counting `int32` bytes); with AVX2 it has since become 2.5 times as fast
+([measured.md](measured.md), 2026-12-31). It encodes at about half of mode 7's speed. A single block
 still decodes from its one substream. Readers older than 1.5.0 refuse both modes.
 Format: [`spec/format.md`](../spec/format.md) §15.
 
